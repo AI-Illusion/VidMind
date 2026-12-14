@@ -1,14 +1,136 @@
-:root {
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --font-sans:
+    'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  --font-mono:
+    'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --bg-canvas: #09090b;
+  --bg-surface: #111218;
+  --bg-surface-2: #171923;
+  --bg-surface-3: #1f2230;
+  --bg-input: #0c0d12;
+  --bg-glass: rgba(13, 14, 20, 0.78);
+  --bg-backdrop: rgba(4, 5, 10, 0.74);
+
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.2);
+
+  --accent: #6366f1;
+  --accent-hover: #818cf8;
+  --accent-cyan: #38bdf8;
+  --accent-soft: rgba(99, 102, 241, 0.14);
+  --accent-soft-hover: rgba(99, 102, 241, 0.22);
+  --accent-border: rgba(99, 102, 241, 0.4);
+  --accent-gradient: linear-gradient(135deg, #6366f1 0%, #38bdf8 100%);
+  --accent-gradient-hover: linear-gradient(135deg, #7577f6 0%, #56ccf9 100%);
+
+  --text-primary: #f4f5f7;
+  --text-body: #d4d7e0;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
+  --text-on-accent: #ffffff;
+
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.12);
+  --success-border: rgba(52, 211, 153, 0.32);
+
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.12);
+  --danger-border: rgba(251, 113, 133, 0.35);
+
+  --warning: #fbbf24;
+  --warning-soft: rgba(251, 191, 36, 0.12);
+
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.56);
+  --shadow-lg: 0 24px 64px -12px rgba(0, 0, 0, 0.78);
+  --shadow-glow: 0 0 0 1px rgba(99, 102, 241, 0.25), 0 12px 40px -12px rgba(99, 102, 241, 0.28);
+  --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-body {
+[data-theme='light'] {
+  color-scheme: light;
+  --bg-canvas: #f7f8fc;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f1f3f9;
+  --bg-surface-3: #e7eaf3;
+  --bg-input: #f8f9fc;
+  --bg-glass: rgba(255, 255, 255, 0.82);
+  --bg-backdrop: rgba(15, 23, 42, 0.42);
+
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-default: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.22);
+
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-cyan: #0284c7;
+  --accent-soft: rgba(79, 70, 229, 0.09);
+  --accent-soft-hover: rgba(79, 70, 229, 0.15);
+  --accent-border: rgba(79, 70, 229, 0.3);
+  --accent-gradient: linear-gradient(135deg, #4f46e5 0%, #0284c7 100%);
+  --accent-gradient-hover: linear-gradient(135deg, #4338ca 0%, #0369a1 100%);
+
+  --text-primary: #0f172a;
+  --text-body: #334155;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-on-accent: #ffffff;
+
+  --success: #059669;
+  --success-soft: rgba(5, 150, 105, 0.1);
+  --success-border: rgba(5, 150, 105, 0.28);
+
+  --danger: #e11d48;
+  --danger-soft: rgba(225, 29, 72, 0.08);
+  --danger-border: rgba(225, 29, 72, 0.28);
+
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.1);
+
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 10px 28px -8px rgba(15, 23, 42, 0.1), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 24px 56px -12px rgba(15, 23, 42, 0.18);
+  --shadow-glow: 0 0 0 1px rgba(79, 70, 229, 0.18), 0 12px 32px -10px rgba(79, 70, 229, 0.18);
+  --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
   margin: 0;
-  min-width: 320px;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
   min-height: 100vh;
+  overflow-x: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  transition:
+    background-color 0.25s ease,
+    color 0.25s ease;
 }
 
 button,
@@ -19,7 +141,25 @@ textarea {
 
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid #c5f946;
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* 柔和的细滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
 }

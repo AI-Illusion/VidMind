@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+
 const authPanel = ref(null)
 const authForm = defineModel({ type: Object, required: true })
 defineProps({
@@ -14,6 +15,7 @@ const closeAuthModal = () => emit('close')
 const handleAuth = () => emit('submit')
 const switchAuthMode = () => emit('switch')
 </script>
+
 <template>
   <div class="auth-backdrop" @click.self="closeAuthModal">
     <div
@@ -25,11 +27,28 @@ const switchAuthMode = () => emit('switch')
       @keydown="trapPanelFocus($event, authPanel)"
     >
       <div class="auth-header">
-        <h2 id="auth-title" class="auth-title">
-          {{ authMode === 'login' ? '用户登录' : '新用户注册' }}
-        </h2>
-        <button class="close-btn" @click="closeAuthModal" aria-label="关闭登录窗口">×</button>
+        <div class="auth-heading">
+          <span class="auth-kicker">VidMind Workspace</span>
+          <h2 id="auth-title" class="auth-title">
+            {{ authMode === 'login' ? '欢迎回来' : '创建账号' }}
+          </h2>
+        </div>
+        <button type="button" class="close-btn" aria-label="关闭登录窗口" @click="closeAuthModal">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+          >
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
+
       <form class="auth-body" @submit.prevent="handleAuth">
         <div class="input-group">
           <label for="auth-username">用户名</label>
@@ -52,7 +71,7 @@ const switchAuthMode = () => emit('switch')
             :autocomplete="authMode === 'login' ? 'current-password' : 'new-password'"
           />
         </div>
-        <div class="input-group" v-if="authMode === 'register'">
+        <div v-if="authMode === 'register'" class="input-group">
           <label for="auth-nickname">昵称</label>
           <input
             id="auth-nickname"
@@ -62,23 +81,26 @@ const switchAuthMode = () => emit('switch')
             autocomplete="nickname"
           />
         </div>
-        <div class="auth-action">
-          <button type="submit" class="cyber-btn" :disabled="authLoading">
-            <span v-if="!authLoading">{{ authMode === 'login' ? '立即登录' : '提交注册' }}</span>
-            <span v-else>请求处理中...</span>
-          </button>
-        </div>
+
+        <button type="submit" class="primary-btn auth-submit" :disabled="authLoading">
+          <span v-if="!authLoading">{{ authMode === 'login' ? '立即登录' : '提交注册' }}</span>
+          <span v-else>请求处理中…</span>
+        </button>
+
         <div class="auth-toggle">
-          <span class="toggle-text">{{ authMode === 'login' ? '没有账号?' : '已有账号?' }}</span>
+          <span class="toggle-text">{{
+            authMode === 'login' ? '还没有账号？' : '已有账号？'
+          }}</span>
           <button
             type="button"
             class="toggle-link"
             :disabled="authLoading"
             @click="switchAuthMode()"
           >
-            {{ authMode === 'login' ? '去注册' : '去登录' }}
+            {{ authMode === 'login' ? '立即注册' : '返回登录' }}
           </button>
         </div>
+
         <p
           v-if="authMessage"
           class="auth-msg"

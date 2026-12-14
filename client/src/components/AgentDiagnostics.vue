@@ -2,34 +2,50 @@
   <div v-if="traceStages.length" class="agent-meta-block">
     <span class="meta-label">{{ title }}</span>
     <div class="stage-list">
-      <span v-for="stage in traceStages" :key="stage[0]">{{ stage[0] }} · {{ stage[1] }}</span>
+      <span v-for="stage in traceStages" :key="stage[0]" class="stage-chip">
+        <span class="stage-name">{{ stage[0] }}</span>
+        <span class="stage-dur">{{ stage[1] }}</span>
+      </span>
     </div>
   </div>
   <div v-if="evaluation && Object.keys(evaluation).length" class="quality-row">
-    <span>结构完整 {{ evaluation.structuredValid ? '通过' : '待完善' }}</span>
+    <span class="quality-chip" :class="{ ok: evaluation.structuredValid }">
+      结构完整 {{ evaluation.structuredValid ? '通过' : '待完善' }}
+    </span>
+    <span class="quality-chip">
+      引文匹配 {{ formatPercent(evaluation.citationMatchRate ?? evaluation.evidenceSupportRate) }}
+    </span>
     <span
-      >引文匹配
-      {{ formatPercent(evaluation.citationMatchRate ?? evaluation.evidenceSupportRate) }}</span
+      class="quality-chip"
+      :class="{
+        ok: evaluation.criticPassed,
+        warn: !evaluation.criticPassed && evaluation.criticStatus !== 'PENDING',
+      }"
     >
-    <span
-      >Critic
+      Critic
       {{
         evaluation.criticPassed
           ? '通过'
           : evaluation.criticStatus === 'PENDING'
             ? '待校验'
             : '未通过，请核验'
-      }}</span
-    >
-
-    <span v-if="evaluation.semanticStatus" role="status">{{
-      status[evaluation.semanticStatus] || '语义待核验'
-    }}</span>
-    <span v-if="evaluation.contradictedClaims">矛盾 {{ evaluation.contradictedClaims }} 条</span>
-    <span v-if="evaluation.unverifiedClaims">待核验 {{ evaluation.unverifiedClaims }} 条</span>
-    <span v-if="evaluation.missingClaims">缺少引文 {{ evaluation.missingClaims }} 条</span>
+      }}
+    </span>
+    <span v-if="evaluation.semanticStatus" class="quality-chip" role="status">
+      {{ status[evaluation.semanticStatus] || '语义待核验' }}
+    </span>
+    <span v-if="evaluation.contradictedClaims" class="quality-chip danger">
+      矛盾 {{ evaluation.contradictedClaims }} 条
+    </span>
+    <span v-if="evaluation.unverifiedClaims" class="quality-chip warn">
+      待核验 {{ evaluation.unverifiedClaims }} 条
+    </span>
+    <span v-if="evaluation.missingClaims" class="quality-chip warn">
+      缺少引文 {{ evaluation.missingClaims }} 条
+    </span>
   </div>
 </template>
+
 <script setup>
 defineProps({
   title: { type: String, default: '执行轨迹' },

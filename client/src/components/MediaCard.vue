@@ -8,34 +8,37 @@
       @click.stop="emit('delete', item)"
     >
       <svg
-        width="18"
-        height="18"
+        width="16"
+        height="16"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.8"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
         <polyline points="3 6 5 6 21 6"></polyline>
-        <path d="M19 6l-1 14H6L5 6"></path>
-        <path d="M8 6V4h8v2"></path>
+        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+        <path d="M10 11v6"></path>
+        <path d="M14 11v6"></path>
+        <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
       </svg>
     </button>
+
     <div class="card-meta">
-      <div class="meta-icon">
+      <div class="meta-icon" :class="statusClass">
         <svg
-          width="24"
-          height="24"
+          width="22"
+          height="22"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
-          stroke-width="1.5"
+          stroke-width="1.75"
           stroke-linecap="round"
           stroke-linejoin="round"
         >
           <polygon points="23 7 16 12 23 17 23 7"></polygon>
-          <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+          <rect x="1" y="5" width="15" height="14" rx="2.5" ry="2.5"></rect>
         </svg>
       </div>
       <div class="meta-info">
@@ -58,12 +61,12 @@
       >
         <span class="item-icon">
           <svg
-            width="20"
-            height="20"
+            width="15"
+            height="15"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="1.5"
+            stroke-width="1.8"
             stroke-linecap="round"
             stroke-linejoin="round"
           >
@@ -83,12 +86,12 @@
       >
         <span class="item-icon">
           <svg
-            width="20"
-            height="20"
+            width="15"
+            height="15"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="1.5"
+            stroke-width="1.8"
             stroke-linecap="round"
             stroke-linejoin="round"
           >
@@ -96,7 +99,6 @@
             <polyline points="14 2 14 8 20 8"></polyline>
             <line x1="16" y1="13" x2="8" y2="13"></line>
             <line x1="16" y1="17" x2="8" y2="17"></line>
-            <polyline points="10 9 9 9 8 9"></polyline>
           </svg>
         </span>
         <span class="item-label">提取文字</span>
@@ -110,31 +112,19 @@
       >
         <span class="item-icon">
           <svg
-            width="20"
-            height="20"
+            width="15"
+            height="15"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="1.5"
+            stroke-width="1.9"
             stroke-linecap="round"
             stroke-linejoin="round"
           >
-            <rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect>
-            <rect x="9" y="9" width="6" height="6"></rect>
-            <line x1="9" y1="1" x2="9" y2="4"></line>
-            <line x1="15" y1="1" x2="15" y2="4"></line>
-            <line x1="9" y1="20" x2="9" y2="23"></line>
-            <line x1="15" y1="20" x2="15" y2="23"></line>
-            <line x1="20" y1="9" x2="23" y2="9"></line>
-            <line x1="20" y1="14" x2="23" y2="14"></line>
-            <line x1="1" y1="9" x2="4" y2="9"></line>
-            <line x1="1" y1="14" x2="4" y2="14"></line>
+            <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"></path>
           </svg>
         </span>
-        <div class="label-group">
-          <span class="item-label">Video Agent</span>
-        </div>
-        <div class="shimmer"></div>
+        <span class="item-label">Video Agent</span>
       </button>
     </div>
   </div>
@@ -188,104 +178,153 @@ const formatTime = (timeStr) => {
 
 <style scoped>
 .project-card {
-  background: var(--bg-card);
-  border-radius: 12px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
-  border: 1px solid var(--border-tech);
-  overflow: hidden;
-  transition: transform 0.2s;
   position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm), var(--inner-highlight);
+  overflow: hidden;
+  transition:
+    transform 0.22s ease,
+    border-color 0.22s ease,
+    box-shadow 0.22s ease;
 }
+
 .project-card:hover {
   transform: translateY(-2px);
-  border-color: var(--accent-lime);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-md), var(--inner-highlight);
 }
+
 .card-meta {
   display: flex;
-  gap: 1.5rem;
-  padding: 1.5rem;
   align-items: center;
-  border-bottom: 1px solid var(--border-tech);
-  background: rgba(18, 21, 18, 0.5);
+  gap: 14px;
+  padding: 20px 44px 18px 20px;
 }
+
 .meta-icon {
-  width: 56px;
-  height: 56px;
-  background: rgba(197, 249, 70, 0.05);
-  border: 1px solid var(--accent-lime);
-  border-radius: 8px;
+  flex-shrink: 0;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-hover);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent-lime);
 }
+
+.meta-icon.processing {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: var(--accent-cyan);
+}
+
+.meta-icon.failed {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.meta-info {
+  min-width: 0;
+  flex: 1;
+}
+
 .filename-mask {
-  font-size: 1.1rem;
+  font-size: 0.96rem;
   font-weight: 600;
+  color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
-}
-.meta-tags {
-  display: flex;
-  gap: 12px;
-  font-size: 0.85rem;
-  font-family: monospace;
-  margin-top: 5px;
-}
-.time-tag {
-  color: var(--text-sub);
-}
-.status-indicator {
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 4px;
-}
-.status-indicator.completed {
-  color: var(--accent-lime);
-  border: 1px solid var(--accent-lime);
-  background: rgba(197, 249, 70, 0.1);
-}
-.status-indicator.processing {
-  color: var(--accent-purple);
-  border: 1px solid var(--accent-purple);
-  animation: blink 1s infinite;
-}
-.status-indicator.failed {
-  color: #ff7c88;
-  border: 1px solid #ff4757;
-  background: rgba(255, 71, 87, 0.08);
-}
-.status-indicator.unknown {
-  color: var(--text-sub);
-  border: 1px solid var(--border-tech);
+  letter-spacing: -0.01em;
 }
 
-/* 删除按钮 */
+.meta-tags {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: 0.76rem;
+}
+
+.time-tag {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.status-indicator {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.status-indicator.completed {
+  color: var(--success);
+  background: var(--success-soft);
+  border: 1px solid var(--success-border);
+}
+
+.status-indicator.processing {
+  color: var(--accent-cyan);
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  animation: pulse-soft 1.6s ease-in-out infinite;
+}
+
+.status-indicator.failed {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+}
+
+.status-indicator.unknown {
+  color: var(--text-muted);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
 .delete-btn {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: 12px;
+  right: 12px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid transparent;
   background: transparent;
-  border: none;
-  width: 36px;
-  height: 36px;
-  color: #71757a;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   opacity: 0;
-  transition:
-    color 0.2s ease,
-    opacity 0.2s ease;
-  z-index: 10;
+  transition: all 0.2s ease;
+  z-index: 5;
 }
+
 .project-card:hover .delete-btn,
 .delete-btn:focus-visible {
   opacity: 1;
 }
+
 .delete-btn:hover:not(:disabled) {
-  color: #ff4757;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
 }
+
 .delete-btn:disabled {
   cursor: progress;
   opacity: 0.5;
@@ -293,66 +332,74 @@ const formatTime = (timeStr) => {
 
 .action-dock {
   display: grid;
-  grid-template-columns: 1fr 1fr 1.5fr;
-  gap: 12px;
-  padding: 12px;
-  background: rgba(5, 8, 5, 0.5);
+  grid-template-columns: 1fr 1fr 1.25fr;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
 }
+
 .dock-item {
-  position: relative;
-  border: 1px solid var(--border-tech);
-  background: var(--bg-card);
-  border-radius: 8px;
-  padding: 16px;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-weight: 500;
   cursor: pointer;
-  transition: all 0.3s;
-  color: var(--text-sub);
-  font-family: monospace;
-  overflow: hidden;
+  white-space: nowrap;
+  transition: all 0.2s ease;
 }
+
+.dock-item .item-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .dock-item:hover:not(:disabled) {
-  color: var(--accent-lime);
-  border-color: var(--accent-lime);
-  background: rgba(197, 249, 70, 0.05);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-surface-3);
 }
+
 .dock-item:disabled {
-  opacity: 0.3;
+  opacity: 0.4;
   cursor: not-allowed;
 }
+
 .dock-item.ai-core {
-  border-color: var(--accent-purple);
-  color: var(--accent-purple);
+  border-color: transparent;
+  background: var(--accent-gradient);
+  color: var(--text-on-accent);
+  font-weight: 600;
+  box-shadow: 0 4px 14px -4px rgba(99, 102, 241, 0.45);
 }
-.dock-item.ai-core .label-group {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  z-index: 1;
-}
-.dock-item.ai-core .item-sub {
-  font-size: 0.75rem;
-  color: var(--accent-purple);
-  opacity: 0.8;
-}
+
 .dock-item.ai-core:hover:not(:disabled) {
-  border-color: var(--accent-lime);
-  color: var(--text-inverse);
-  background: var(--accent-lime);
+  background: var(--accent-gradient-hover);
+  box-shadow: 0 8px 20px -4px rgba(99, 102, 241, 0.55);
+  transform: translateY(-1px);
 }
-.dock-item.ai-core:hover:not(:disabled) .item-sub {
-  color: var(--text-inverse);
+
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
 }
 
 @media (max-width: 720px) {
   .action-dock {
     grid-template-columns: 1fr;
-  }
-  .filename-mask {
-    max-width: 55vw;
   }
   .delete-btn {
     opacity: 1;
