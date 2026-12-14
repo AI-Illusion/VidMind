@@ -1,0 +1,5 @@
+{
+  "name": "vidmind-extension",
+  "private": true,
+  "type": "module"
+}
