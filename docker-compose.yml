@@ -35,7 +35,6 @@ services:
       retries: 20
 
   qdrant:
-    profiles: ["vector"]
     image: qdrant/qdrant:v1.18.2@sha256:75eab8c4ba42096724fdcfde8b4de0b5713d529dde32f285a1f86fdcb2c9e50c
     ports:
       - "127.0.0.1:6333:6333"
@@ -81,6 +80,59 @@ services:
     command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf
     depends_on:
       - rmqnamesrv
+
+  backend:
+    build:
+      context: .
+      dockerfile: infra/app/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_started}
+      rmqbroker: {condition: service_started}
+      qdrant: {condition: service_started}
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-9090}:9090"
+    env_file: .env
+    environment:
+      MYSQL_ROOT_PASSWORD: ""
+      JAVA_HOME: /opt/java/openjdk
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: "9090"
+      DB_URL: "jdbc:mysql://mysql:3306/media_db?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8&allowPublicKeyRetrieval=true"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      QDRANT_URL: http://qdrant:6333
+      ROCKETMQ_NAME_SERVER: rmqnamesrv:9876
+      YTDLP_PATH: /opt/tools/bin/yt-dlp
+      YTDLP_COOKIES: ""
+      YTDLP_COOKIES_FROM_BROWSER: ""
+      FFMPEG_DIR: /usr/bin
+      OCR_COMMAND: /usr/bin/tesseract
+      TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
+      TZ: Asia/Shanghai
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/health | grep -q UP"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 90s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: infra/app/web.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:5173:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
 
 volumes:
   rocketmq-store:

@@ -20,5 +20,7 @@ minio/data/
 rocketmq/logs/
 rocketmq/store/
 tessdata/
+logs/
+.vidmind-pids.json
 *.log
 *.tmp
