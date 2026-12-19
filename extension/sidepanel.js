@@ -12,7 +12,17 @@ async function forgetTask() {
   await store.remove(TASK_KEY)
 }
 const TOKEN_KEY = 'authToken'
-const DEFAULT_GOAL = '理解视频核心内容，提炼关键结论，并给出带时间戳的证据和可执行建议'
+const DEFAULT_MODE = 'LEARNING'
+const SUPPORTED_MODES = new Set(['LEARNING', 'GENERAL'])
+const DEFAULT_GOAL_BY_MODE = {
+  LEARNING: '按视频内容类型生成结构化图文精讲',
+  GENERAL: '提炼视频核心重点与关键时间线',
+}
+const normalizeMode = (mode) => (SUPPORTED_MODES.has(mode) ? mode : DEFAULT_MODE)
+const resolveEffectiveGoal = (rawGoal, mode) => {
+  const trimmed = typeof rawGoal === 'string' ? rawGoal.trim() : ''
+  return trimmed || DEFAULT_GOAL_BY_MODE[normalizeMode(mode)]
+}
 const MAX_RECONNECT = 3
 const STAGES = ANALYSIS_STAGES
 
@@ -375,7 +385,7 @@ async function enterReadyView({ silentPrefill = false } = {}) {
   const version = operationVersion
   const previousUrl = els.videoUrl.value
   showView('ready')
-  if (!els.goal.value) els.goal.value = DEFAULT_GOAL
+  els.mode.value = normalizeMode(els.mode.value)
   try {
     const url = await prefillFromActiveTab()
     if (version !== operationVersion || els.readyView.hidden || els.videoUrl.value !== previousUrl)
@@ -396,19 +406,18 @@ async function enterReadyView({ silentPrefill = false } = {}) {
 async function submitAnalysis() {
   if (els.submitBtn.disabled) return
   const url = normalizeHttpUrl(els.videoUrl.value)
-  const goal = els.goal.value.trim()
+  const mode = normalizeMode(els.mode.value)
+  const rawGoal = els.goal.value.trim()
   if (!url) {
     showNotice('请填写合法的 http/https 视频链接', true)
     return
   }
-  if (!goal) {
-    showNotice('请填写分析目标', true)
-    return
-  }
-  if (goal.length > 500) {
+  if (rawGoal.length > 500) {
     showNotice('分析目标不能超过 500 字', true)
     return
   }
+  const goal = resolveEffectiveGoal(rawGoal, mode)
+  els.mode.value = mode
   const version = ++operationVersion
   sourceVideoUrl = url
   els.videoUrl.value = url
@@ -429,25 +438,9 @@ async function submitAnalysis() {
     if (!mediaId) throw new Error('后端未返回视频 ID，无法提交分析')
 
     importedMedia = { url, id: mediaId }
-    await store.set({ [TASK_KEY]: { mediaId, url, goal, pending: true } })
+    await store.set({ [TASK_KEY]: { mediaId, url, goal, mode, pending: true } })
     if (version !== operationVersion) return
     els.statusMessage.textContent = '正在提交分析任务…'
-    let mode = els.mode.value || 'AUTO'
-    if (mode === 'AUTO') {
-      try {
-        const decision = await requestJson('/analysis/route', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ goal }),
-        })
-        mode = decision?.mode || 'GENERAL'
-      } catch (error) {
-        if (version !== operationVersion || error.status === 401) return
-        // 路由不可用时回退通用模式，不阻断分析（与 README 行为一致）。
-        mode = 'GENERAL'
-      }
-    }
-    if (version !== operationVersion) return
 
     const params = new URLSearchParams({ id: String(mediaId), goal, mode })
     const response = await apiRequest(`/analysis/ai?${params}`, { method: 'POST' })
@@ -535,6 +528,9 @@ async function init() {
 
   els.loginForm.addEventListener('submit', handleLogin)
   els.grabBtn.addEventListener('click', () => enterReadyView())
+  els.mode.addEventListener('change', () => {
+    els.goal.value = ''
+  })
   els.submitBtn.addEventListener('click', submitAnalysis)
   els.backBtn.addEventListener('click', () => {
     void forgetTask()
@@ -555,11 +551,11 @@ async function init() {
         showView('ready')
         return
       }
-      els.mode.value = task.mode
+      els.mode.value = normalizeMode(task.mode)
       showView('running')
       setBusy(true)
       resetRunningView()
-      startStream(task.mediaId, task.goal, task.mode)
+      startStream(task.mediaId, task.goal, normalizeMode(task.mode))
       return
     }
     await enterReadyView({ silentPrefill: true })

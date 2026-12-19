@@ -3,35 +3,60 @@ import { API_BASE, apiRequest, captureAuthSession } from './api.js'
 import { DEMO_EVALUATION, DEMO_ITEM, DEMO_PLAN, DEMO_RESULT, DEMO_TRACE } from './demoData.js'
 import { renderMarkdown } from './markdown.js'
 
-const DEFAULT_GOAL = '理解视频核心内容，提炼关键结论，并给出带时间戳的证据和可执行建议'
+const DEFAULT_ANALYSIS_MODE = 'LEARNING'
+const SUPPORTED_MODES = new Set(['LEARNING', 'GENERAL'])
+const DEFAULT_GOAL_BY_MODE = {
+  LEARNING: '按视频内容类型生成结构化图文精讲',
+  GENERAL: '提炼视频核心重点与关键时间线',
+}
 
-// 分析模式选项。GENERAL/LEARNING/REVIEW/CREATION 与后端 AnalysisMode 枚举一一对应,value 直接作为 mode 参数;
-// AUTO 是纯前端选项:提交前先调 /analysis/route 让 AI 判定出具体模式,再据此发起分析——
-// AUTO 本身绝不会作为 mode 发到任何带 key 的后端接口,从根上避免读写端 key 不对称。
+// 精简双模式：图文精讲（默认，按视频类型自适应结构）与极速概览（高密度要点与关键时间线）。
+// 彻底移除前端 AUTO 前置路由，避免多一次无谓 LLM 调用，同时与后端 AnalysisMode 枚举保持一致。
 const ANALYSIS_MODES = [
-  { value: 'AUTO', title: '自动', description: 'AI 按目标智能选择模式' },
-  { value: 'GENERAL', title: '通用', description: '结论 · 时间戳证据 · 建议' },
-  { value: 'LEARNING', title: '学习', description: '知识点大纲 · 重点难点 · 自测题' },
-  { value: 'REVIEW', title: '审查', description: '逻辑漏洞 · 夸大表述 · 遗漏点' },
-  { value: 'CREATION', title: '创作', description: '爆点片段 · 标题 · 口播脚本' },
+  { value: 'LEARNING', title: '图文精讲', description: '自动适配视频类型 · 截图与结构化精讲' },
+  { value: 'GENERAL', title: '极速概览', description: '高密度重点 · 关键时间线与待办' },
 ]
-const GOAL_PRESETS = [
-  {
-    title: '学习笔记',
-    description: '章节、知识点与复习建议',
-    prompt: '生成结构化学习笔记，按章节提炼知识点，引用关键时间戳，并给出复习建议',
-  },
-  {
-    title: '会议纪要',
-    description: '结论、分歧与待办事项',
-    prompt: '生成会议纪要，整理核心议题、明确结论、分歧点和待办事项，并引用对应时间戳',
-  },
-  {
-    title: '操作手册',
-    description: '步骤、条件与异常处理',
-    prompt: '生成可执行操作手册，提取前置条件、操作步骤、注意事项和异常处理，并引用对应时间戳',
-  },
-]
+
+// 单行动态快捷胶囊：点击仅填入方向词，不与模式产生高亮冲突。
+const GOAL_CHIPS_BY_MODE = {
+  LEARNING: [
+    {
+      title: '学习笔记',
+      prompt:
+        '按知识脉络生成结构化图文学习笔记，讲清核心原理、重难点、高频易错点，并附自测题与复习建议',
+    },
+    {
+      title: '影视/纪录片精讲',
+      prompt: '按剧情与主题脉络生成沉浸式图文精讲，梳理关键转折、名场面画面解读与核心看点',
+    },
+    {
+      title: '技术原理与公式',
+      prompt: '系统拆解视频中的技术架构、核心原理、推导公式与关键代码，配合画面截图与对比表格讲透',
+    },
+    {
+      title: '深度干货拆解',
+      prompt: '深度拆解视频的核心观点、方法论框架、底层逻辑与可复用案例',
+    },
+  ],
+  GENERAL: [
+    {
+      title: '核心重点速览',
+      prompt: '快速提炼视频核心主旨、关键结论与重要时间线，用高密度要点呈现',
+    },
+    {
+      title: '会议纪要与待办',
+      prompt: '整理会议核心议题、明确结论、关键分歧与可执行待办事项，并标注对应时间戳',
+    },
+    {
+      title: '步骤与操作手册',
+      prompt: '提取前置条件、分步操作流程、注意事项与异常处理，生成可直接照做的操作手册',
+    },
+    {
+      title: '查错与观点核验',
+      prompt: '逐项核查视频中的核心论点、数据与推导，指出证据不足、夸大表述、逻辑漏洞或遗漏点',
+    },
+  ],
+}
 const STAGE_LABELS = {
   VIDEO_CONTEXT: '解析语音与画面',
   RETRIEVAL: '检索相关证据',
@@ -53,8 +78,8 @@ function createSidebarState() {
     streamOffline: false,
     streamRetry: 0,
     mediaId: null,
-    goal: DEFAULT_GOAL,
-    analysisMode: 'GENERAL',
+    goal: '',
+    analysisMode: DEFAULT_ANALYSIS_MODE,
     playbackUrl: '',
     playbackLoading: false,
     playbackError: '',
@@ -112,11 +137,13 @@ export function useAnalysisWorkspace({
     ]),
   )
   const renderedMarkdown = computed(() => renderMarkdown(sidebar.value.content))
+  const goalChips = computed(() => GOAL_CHIPS_BY_MODE[normalizeMode(sidebar.value.analysisMode)])
   const isCurrentWorkspace = (id, type, goal = null, analysisMode = null) =>
     sidebar.value.mediaId === id &&
     sidebar.value.type === type &&
-    (goal === null || sidebar.value.goal === goal) &&
-    (analysisMode === null || sidebar.value.analysisMode === analysisMode)
+    (goal === null ||
+      resolveEffectiveGoal(sidebar.value.goal, sidebar.value.analysisMode) === goal) &&
+    (analysisMode === null || normalizeMode(sidebar.value.analysisMode) === analysisMode)
 
   const openSidebar = (type, title) => {
     workspaceVersion += 1
@@ -133,11 +160,11 @@ export function useAnalysisWorkspace({
   }
 
   const closeSidebar = () => {
-    if (sidebar.value.type === 'ai' && sidebar.value.mediaId) {
+    if (!demoMode && sidebar.value.type === 'ai' && sidebar.value.mediaId) {
       // goal 与 mode 一起持久化:二者共同决定任务身份,重开时必须成对恢复,
-      // 否则会用错模式去查状态,导致"上次的非通用分析结果查不到"。
+      // 否则会用错模式去查状态,导致"上次的分析结果查不到"。
       saveGoalDraft(sidebar.value.mediaId, sidebar.value.goal)
-      saveModeDraft(sidebar.value.mediaId, sidebar.value.analysisMode)
+      saveModeDraft(sidebar.value.mediaId, normalizeMode(sidebar.value.analysisMode))
     }
     evidenceRequestVersion += 1
     historyRequestVersion += 1
@@ -174,7 +201,7 @@ export function useAnalysisWorkspace({
     id,
     goal,
     includeEvaluation,
-    analysisMode = sidebar.value.analysisMode || 'GENERAL',
+    analysisMode = normalizeMode(sidebar.value.analysisMode),
   ) => {
     const isCurrent = captureWorkspace()
     const version = ++metadataRequestVersion
@@ -198,9 +225,9 @@ export function useAnalysisWorkspace({
     if (includeEvaluation && evaluation) sidebar.value.evaluation = evaluation
   }
 
-  const startTaskStream = (id, type, goal = '', analysisMode = 'GENERAL') => {
+  const startTaskStream = (id, type, goal = '', analysisMode = DEFAULT_ANALYSIS_MODE) => {
     const isCurrentSession = captureAuthSession()
-    const resolvedMode = analysisMode || 'GENERAL'
+    const resolvedMode = normalizeMode(analysisMode)
     const scope = type === 'ai' ? analysisScope(goal, resolvedMode) : ''
     const isCurrentTask = () =>
       isCurrentSession() &&
@@ -361,10 +388,10 @@ export function useAnalysisWorkspace({
     }
   }
 
-  const analyze = async (id, goal, mode = 'GENERAL') => {
+  const analyze = async (id, goal, mode = DEFAULT_ANALYSIS_MODE) => {
     const isCurrentSession = captureAuthSession()
     const isCurrent = captureWorkspace()
-    const resolvedMode = mode || 'GENERAL'
+    const resolvedMode = normalizeMode(mode)
     const scope = analysisScope(goal, resolvedMode)
     if (taskStreams.has(id, 'ai', scope)) {
       sidebar.value.mode = 'result'
@@ -416,9 +443,10 @@ export function useAnalysisWorkspace({
     const historyVersion = ++historyRequestVersion
     const isCurrent = captureWorkspace()
     evidenceRequestVersion += 1
-    const goal = loadGoalDraft(item.id)
-    // 恢复上次使用的模式,与 goal 一起构成任务身份;缺省为通用模式。
-    const analysisMode = loadModeDraft(item.id)
+    const goal = demoMode ? '' : loadGoalDraft(item.id)
+    // 恢复上次使用的模式,与 goal 一起构成任务身份;缺省为图文精讲(LEARNING)。
+    const analysisMode = demoMode ? DEFAULT_ANALYSIS_MODE : loadModeDraft(item.id)
+    const effectiveGoal = resolveEffectiveGoal(goal, analysisMode)
     sidebar.value = {
       ...createSidebarState(),
       visible: true,
@@ -433,8 +461,8 @@ export function useAnalysisWorkspace({
     try {
       const params = new URLSearchParams({
         id: String(item.id),
-        goal,
-        mode: sidebar.value.analysisMode || 'GENERAL',
+        goal: effectiveGoal,
+        mode: analysisMode,
       })
       const response = await apiRequest(`/analysis/analysis-status?${params}`)
       if (!response.ok) {
@@ -455,13 +483,13 @@ export function useAnalysisWorkspace({
         sidebar.value.mode = 'result'
         sidebar.value.content = status.result || ''
         sidebar.value.loading = false
-        await refreshAgentMeta(item.id, goal, true, analysisMode)
+        await refreshAgentMeta(item.id, effectiveGoal, true, analysisMode)
       } else if (status.state === 'QUEUED' || status.state === 'PROCESSING') {
         sidebar.value.mode = 'result'
         sidebar.value.loading = true
         sidebar.value.statusMessage = status.message || '正在恢复上一次未完成的分析任务'
-        startTaskStream(item.id, 'ai', goal, analysisMode)
-        await refreshAgentMeta(item.id, goal, false, analysisMode)
+        startTaskStream(item.id, 'ai', effectiveGoal, analysisMode)
+        await refreshAgentMeta(item.id, effectiveGoal, false, analysisMode)
       } else if (status.state === 'FAILED') {
         if (status.result) {
           sidebar.value.mode = 'result'
@@ -492,21 +520,11 @@ export function useAnalysisWorkspace({
     sidebar.value.evaluation = DEMO_EVALUATION
   }
 
-  // AUTO 模式的意图路由:仅凭目标文本让后端 AI 判定出具体模式。apiRequest 已解包信封,
-  // response.json() 直接就是 { mode, reason }。失败由调用方兜底,这里只负责发起请求。
-  const routeMode = async (goal) => {
-    const response = await apiRequest('/analysis/route', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ goal }),
-    })
-    if (!response.ok) throw new Error(await response.text())
-    return response.json()
-  }
-
   const submitAgent = async () => {
-    const goal = sidebar.value.goal.trim()
-    if (!goal || sidebar.value.loading) return
+    if (sidebar.value.loading) return
+    const draftGoal = sidebar.value.goal.trim()
+    const mode = normalizeMode(sidebar.value.analysisMode)
+    const effectiveGoal = resolveEffectiveGoal(draftGoal, mode)
     historyRequestVersion += 1
     workspaceVersion += 1
     metadataRequestVersion += 1
@@ -516,10 +534,12 @@ export function useAnalysisWorkspace({
     sidebar.value.evidenceLoading = false
     sidebar.value.evidenceResults = []
     sidebar.value.evidenceError = ''
-    // 后端、SSE scope 与异步回调必须使用同一份归一化目标，否则前后空格会让当前任务判定失配。
-    sidebar.value.goal = goal
+    // 留空直接提交时保持草稿为空，实际下发给后端与 SSE 的任务目标统一由 resolveEffectiveGoal 归一化。
+    sidebar.value.goal = draftGoal
+    sidebar.value.analysisMode = mode
     sidebar.value.error = ''
-    saveGoalDraft(mediaId, goal)
+    saveGoalDraft(mediaId, draftGoal)
+    saveModeDraft(mediaId, mode)
     Object.assign(sidebar.value, {
       plan: null,
       trace: null,
@@ -542,35 +562,14 @@ export function useAnalysisWorkspace({
       }, 450)
       return
     }
-    let mode = sidebar.value.analysisMode || 'GENERAL'
-    if (mode === 'AUTO') {
-      // 先把 AUTO 落定成具体模式,再提交。落定结果写回 sidebar.analysisMode,
-      // 之后的状态查询 / 重跑 / 元信息刷新都用它,确保与提交端 key 完全一致。
-      sidebar.value.mode = 'result'
-      sidebar.value.loading = true
-      sidebar.value.content = ''
-      sidebar.value.statusMessage = '正在识别分析意图…'
-      let decision = null
-      try {
-        decision = await routeMode(goal)
-      } catch (error) {
-        console.warn('intent routing failed', error)
-      }
-      // 路由是异步的,用户可能已切到别的视频或改了目标;仅当仍停留在同一任务时才落定并继续。
-      if (!isCurrent() || sidebar.value.mediaId !== mediaId || sidebar.value.goal.trim() !== goal)
-        return
-      if (decision && decision.mode) {
-        mode = decision.mode
-        showMessage(`AI 已识别为「${modeTitle(mode)}」模式：${decision.reason || ''}`.trim())
-      } else {
-        mode = 'GENERAL'
-        showMessage('意图识别暂不可用，已按通用模式分析', true)
-      }
-      sidebar.value.analysisMode = mode
-    }
-    // 记住这次实际使用的具体模式,重开面板时据此恢复,保证能查回本次分析结果。
-    saveModeDraft(mediaId, mode)
-    await analyze(mediaId, goal, mode)
+    await analyze(mediaId, effectiveGoal, mode)
+  }
+
+  const selectAnalysisMode = (mode) => {
+    const nextMode = normalizeMode(mode)
+    if (sidebar.value.analysisMode === nextMode) return
+    sidebar.value.analysisMode = nextMode
+    sidebar.value.goal = ''
   }
 
   const startNewAnalysis = () => {
@@ -629,8 +628,8 @@ export function useAnalysisWorkspace({
     }
 
     const mediaId = sidebar.value.mediaId
-    const goal = sidebar.value.goal
-    const analysisMode = sidebar.value.analysisMode || 'GENERAL'
+    const analysisMode = normalizeMode(sidebar.value.analysisMode)
+    const goal = resolveEffectiveGoal(sidebar.value.goal, analysisMode)
     sidebar.value.rerunLoading = true
     try {
       const reviseParams = new URLSearchParams({ mode: analysisMode })
@@ -688,8 +687,8 @@ export function useAnalysisWorkspace({
     }
 
     const mediaId = sidebar.value.mediaId
-    const goal = sidebar.value.goal
-    const analysisMode = sidebar.value.analysisMode || 'GENERAL'
+    const analysisMode = normalizeMode(sidebar.value.analysisMode)
+    const goal = resolveEffectiveGoal(sidebar.value.goal, analysisMode)
     sidebar.value.followUpLoading = true
     try {
       const response = await apiRequest('/analysis/follow-up', {
@@ -779,8 +778,8 @@ export function useAnalysisWorkspace({
       return
     }
     const mediaId = sidebar.value.mediaId
-    const goal = sidebar.value.goal
-    const analysisMode = sidebar.value.analysisMode || 'GENERAL'
+    const analysisMode = normalizeMode(sidebar.value.analysisMode)
+    const goal = resolveEffectiveGoal(sidebar.value.goal, analysisMode)
     sidebar.value.feedbackLoading = true
     try {
       const response = await apiRequest('/analysis/agent-feedback', {
@@ -828,6 +827,8 @@ export function useAnalysisWorkspace({
     try {
       localStorage.removeItem(goalDraftKey(mediaId))
       localStorage.removeItem(modeDraftKey(mediaId))
+      localStorage.removeItem(`vidmind:goal:${draftOwner()}:${mediaId}`)
+      localStorage.removeItem(`vidmind:mode:${draftOwner()}:${mediaId}`)
     } catch {
       // Storage being unavailable should not block media deletion.
     }
@@ -836,13 +837,14 @@ export function useAnalysisWorkspace({
 
   return {
     sidebar,
-    goalPresets: GOAL_PRESETS,
+    goalChips,
     analysisModes: ANALYSIS_MODES,
     traceStages,
     renderedMarkdown,
     transcribe,
     closeSidebar,
     openAgent,
+    selectAnalysisMode,
     submitAgent,
     startNewAnalysis,
     showDemoResult,
@@ -871,12 +873,18 @@ async function readSettledJson(result) {
   }
 }
 
-function modeTitle(value) {
-  return ANALYSIS_MODES.find((m) => m.value === value)?.title || value
+function normalizeMode(mode) {
+  return SUPPORTED_MODES.has(mode) ? mode : DEFAULT_ANALYSIS_MODE
+}
+
+function resolveEffectiveGoal(rawGoal, mode) {
+  const trimmed = typeof rawGoal === 'string' ? rawGoal.trim() : ''
+  if (trimmed) return trimmed
+  return DEFAULT_GOAL_BY_MODE[normalizeMode(mode)]
 }
 
 function analysisScope(goal, mode) {
-  return `${mode || 'GENERAL'}:${goal}`
+  return `${normalizeMode(mode)}:${goal}`
 }
 
 function formatDuration(value) {
@@ -897,44 +905,47 @@ function draftOwner() {
   }
 }
 function goalDraftKey(mediaId) {
-  return `vidmind:goal:${draftOwner()}:${mediaId}`
+  return `vidmind:v2:goal:${draftOwner()}:${mediaId}`
 }
 
 function loadGoalDraft(mediaId) {
   try {
-    return localStorage.getItem(goalDraftKey(mediaId)) || DEFAULT_GOAL
+    return localStorage.getItem(goalDraftKey(mediaId)) || ''
   } catch {
-    return DEFAULT_GOAL
+    return ''
   }
 }
 
 function saveGoalDraft(mediaId, goal) {
-  if (!mediaId || !goal?.trim()) return
+  if (!mediaId) return
   try {
-    localStorage.setItem(goalDraftKey(mediaId), goal.trim())
+    const trimmed = typeof goal === 'string' ? goal.trim() : ''
+    if (!trimmed) {
+      localStorage.removeItem(goalDraftKey(mediaId))
+    } else {
+      localStorage.setItem(goalDraftKey(mediaId), trimmed)
+    }
   } catch {
     // Private browsing can disable storage; the current session still works.
   }
 }
 
 function modeDraftKey(mediaId) {
-  return `vidmind:mode:${draftOwner()}:${mediaId}`
+  return `vidmind:v2:mode:${draftOwner()}:${mediaId}`
 }
 
 function loadModeDraft(mediaId) {
   try {
-    return localStorage.getItem(modeDraftKey(mediaId)) || 'GENERAL'
+    return normalizeMode(localStorage.getItem(modeDraftKey(mediaId)))
   } catch {
-    return 'GENERAL'
+    return DEFAULT_ANALYSIS_MODE
   }
 }
 
-// 只持久化“具体模式”。AUTO 是临时选择,落定后才是真实模式;绝不把 AUTO 写进草稿,
-// 否则重开时会用 AUTO 去查状态(后端按 GENERAL 解析),反而查不回真正的结果。
 function saveModeDraft(mediaId, mode) {
-  if (!mediaId || !mode || mode === 'AUTO') return
+  if (!mediaId) return
   try {
-    localStorage.setItem(modeDraftKey(mediaId), mode)
+    localStorage.setItem(modeDraftKey(mediaId), normalizeMode(mode))
   } catch {
     // Private browsing can disable storage; the current session still works.
   }

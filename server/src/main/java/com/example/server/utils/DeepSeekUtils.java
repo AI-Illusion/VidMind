@@ -350,9 +350,9 @@ public class DeepSeekUtils {
                        - evidence.content 必须直接摘自原始片段，完整覆盖该条 conclusion 的全部要点，timestampMs 必须落在原始片段内，source 只能是 ASR、OCR 或 ASR+OCR；
                        - ASR+OCR 必须引用两种来源，使用「语音原文 / 单帧文字」格式。
                     3. 上层阅读字段（guide）：
-                       - 用自然、通俗、有逻辑的 Markdown 撰写高质量精讲正文，避免僵硬的纯单行列表；
-                       - 善用 ### 小标题、自然段落、对比表格、分步拆解、代码块与 LaTeX 数学公式（行内用 $...$，独立公式用 $$...$$）；
-                       - 图文并茂：VideoContext 中 segments[].evidenceFrames 若存在形如 "185000|evidence-frames/..." 的条目，竖线前的数字为该视频关键帧的精确毫秒时间戳（如 185000 对应 03:05）。在讲解架构图、PPT、公式板书或代码画面时，请独占一行插入 [[frame:MM:SS|简短画面说明]]（挑选 2 到 6 张最有价值的真实关键帧，只使用上下文中确实存在的时间点附近），并在正文中自然穿插 [MM:SS] 时间戳。
+                       - 用自然、清晰、有逻辑的 Markdown 撰写面向读者的正文，具体详略与文风遵循本次分析模式要求；
+                       - 按视频内容类型选用合适的表达形式（### 小标题、自然段落、要点列表、对比表格、代码块或 LaTeX 公式 $...$/$$...$$，非技术/非教学视频不要强凑公式）；
+                       - 图文并茂：VideoContext 中 segments[].evidenceFrames 若存在形如 "185000|evidence-frames/..." 的条目，竖线前的数字为该视频关键帧的精确毫秒时间戳（如 185000 对应 03:05）。在涉及架构图、PPT、公式板书、代码画面或关键名场面时，按需独占一行插入 [[frame:MM:SS|简短画面说明]]（挑选最有价值的真实关键帧，只使用上下文中确实存在的时间点附近），并在关键章节或转折处轻度附 [MM:SS] 时间戳。
                     4. 如果存在 Critic 反馈，只修正被指出的问题，并保留已经核验通过的结论和证据。
 
                     只返回 JSON：
@@ -472,7 +472,7 @@ public class DeepSeekUtils {
         + modeInstruction
         + "\n在返回的 JSON 中额外包含一个 \"sections\" 数组,每个元素形如 "
         + "{\"key\": \"英文标识\", \"title\": \"面向用户的标题\", \"items\": [\"要点\"]};"
-        + "仍需保留 title、guide、conclusions、evidence、suggestions，其中 guide 负责连贯图文精讲，sections 负责精炼速查/练习，所有内容均须基于视频证据，不得虚构。";
+        + "仍需保留 title、guide、conclusions、evidence、suggestions，其中 guide 负责面向读者的正文呈现，sections 负责按需补充的速查模块（若当前视频类型或模式无需某段落可直接省略或返回空数组 []），所有内容均须基于视频证据，不得虚构。";
   }
 
   private <T> T parseJson(String response, Class<T> type) throws Exception {

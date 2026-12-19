@@ -78,4 +78,51 @@ class GuideFrameRendererTest {
     String rendered = renderer.resolveFrames(10L, "正文\n[[frame:01:25|编码器流程]]\n结束");
     assertEquals("正文\n[01:25](#video-t=85) 编码器流程\n结束", rendered);
   }
+
+  @Test
+  void adaptiveLearningProfileRequiresOnlyOutlineAndKeypointsAndHidesEmptySections() {
+    var registry = new com.example.server.service.mode.ModeRegistry();
+    var learning = registry.of(com.example.server.dto.AnalysisMode.LEARNING);
+    var general = registry.of(com.example.server.dto.AnalysisMode.GENERAL);
+
+    assertEquals("图文精讲", learning.displayName());
+    assertEquals(List.of("outline", "keypoints"), learning.requiredSectionKeys());
+    assertEquals("极速概览", general.displayName());
+    assertEquals(List.of(), general.requiredSectionKeys());
+
+    AnalysisResult movieRecap =
+        new AnalysisResult(
+            "星际穿越精讲",
+            List.of("库珀通过五维空间向墨菲传递量子数据"),
+            List.of(
+                new AnalysisResult.Evidence(
+                    120_000, "ASR", "库珀进入五维超立方体并通过手表指针传递引力数据", "库珀通过五维空间向墨菲传递量子数据")),
+            List.of(),
+            List.of(
+                new AnalysisResult.Section("outline", "脉络大纲", List.of("00:00 启程与虫洞穿越")),
+                new AnalysisResult.Section("keypoints", "核心看点", List.of("时间膨胀与亲情伏笔")),
+                new AnalysisResult.Section("quiz", "自测题", List.of()),
+                new AnalysisResult.Section("pitfalls", "易错点", List.of("   "))),
+            "### 剧情主线\n\n故事从地球沙尘暴危机展开。\n");
+
+    assertTrue(AgentLoopService.isResultValid(movieRecap, learning));
+    assertEquals(2, movieRecap.sections().size());
+
+    String guideMarkdown = movieRecap.toMarkdown();
+    assertTrue(guideMarkdown.contains("## 脉络大纲"));
+    assertTrue(guideMarkdown.contains("## 核心看点"));
+    assertFalse(guideMarkdown.contains("## 自测题"));
+    assertFalse(guideMarkdown.contains("## 易错点"));
+
+    AnalysisResult structuredOnly =
+        new AnalysisResult(
+            "会议速览",
+            List.of("七月二十五日前完成灰度发布"),
+            List.of(
+                new AnalysisResult.Evidence(15_000, "ASR", "会议决定在七月二十五日前完成灰度发布", "七月二十五日前完成灰度发布")),
+            List.of("张明跟进发布清单"),
+            List.of(new AnalysisResult.Section("quiz", "自测题", List.of())),
+            "");
+    assertFalse(structuredOnly.toMarkdown().contains("## 自测题"));
+  }
 }

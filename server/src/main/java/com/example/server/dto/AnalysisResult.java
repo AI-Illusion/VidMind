@@ -25,8 +25,16 @@ public record AnalysisResult(
     conclusions = conclusions == null ? List.of() : List.copyOf(conclusions);
     evidence = evidence == null ? List.of() : List.copyOf(evidence);
     suggestions = suggestions == null ? List.of() : List.copyOf(suggestions);
-    // 模式化产物段落。GENERAL 模式不产出,反序列化缺省时为 null → 归一为空 → 渲染与原来一致。
-    sections = sections == null ? List.of() : List.copyOf(sections);
+    // 模式化产物段落。空条目段落在构建期自动剔除,确保非适用段落(如影视解说中的空 quiz)不会触发空占位或校验误杀。
+    sections =
+        sections == null
+            ? List.of()
+            : sections.stream()
+                .filter(
+                    section ->
+                        section != null
+                            && section.items().stream().anyMatch(item -> !item.isBlank()))
+                .toList();
     guide = guide == null ? "" : guide.trim();
   }
 
@@ -76,8 +84,9 @@ public record AnalysisResult(
                 .append('\n'));
     result.append("\n## 建议\n");
     suggestions.forEach(item -> result.append("- ").append(item).append('\n'));
-    // 模式化段落追加在通用结构之后;GENERAL 无 sections,此循环不产生任何输出。
+    // 模式化段落追加在通用结构之后;空段落自动跳过不占位。
     for (Section section : sections) {
+      if (section.items().isEmpty()) continue;
       result.append("\n## ").append(section.title()).append('\n');
       section.items().forEach(item -> result.append("- ").append(item).append('\n'));
     }

@@ -35,8 +35,8 @@ class Element {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve))
 
-test('401 during import or automatic routing keeps the login view and stops submission', async () => {
-  for (const failAt of ['upload', 'route']) {
+test('401 during import or analysis submission keeps the login view and stops submission', async () => {
+  for (const failAt of ['upload', 'submit']) {
     const elements = new Map()
     const element = (id) => {
       if (!elements.has(id)) elements.set(id, new Element())
@@ -66,14 +66,20 @@ test('401 during import or automatic routing keeps the login view and stops subm
         if (failAt === 'upload') return new Response('expired', { status: 401 })
         return Response.json({ code: 0, message: 'success', data: { id: 7 } })
       }
-      if (url.includes('/analysis/route')) return new Response('expired', { status: 401 })
+      if (url.includes('/analysis/ai?')) {
+        assert.equal(url.includes('/analysis/route'), false)
+        const params = new URLSearchParams(url.split('?')[1])
+        assert.equal(params.get('mode'), 'LEARNING')
+        assert.equal(params.get('goal'), '按视频内容类型生成结构化图文精讲')
+        return new Response('expired', { status: 401 })
+      }
       throw new Error(`unexpected request: ${url}`)
     }
     await import(`../sidepanel.js?auth-case=${failAt}`)
     await flush()
     element('video-url').value = 'vimeo.com/1234'
-    element('goal').value = 'summarize the video'
-    element('mode').value = 'AUTO'
+    element('goal').value = ''
+    element('mode').value = 'LEARNING'
     await element('submit-btn').handlers.get('click')()
     assert.equal(element('login-view').hidden, false)
     assert.equal(element('ready-view').hidden, true)
@@ -82,8 +88,14 @@ test('401 during import or automatic routing keeps the login view and stops subm
     assert.equal(element('result').className, 'result')
     assert.equal(token, null)
     assert.equal(
-      requests.some((url) => url.includes('/analysis/ai?')),
+      requests.some((url) => url.includes('/analysis/route')),
       false,
     )
+    if (failAt === 'upload') {
+      assert.equal(
+        requests.some((url) => url.includes('/analysis/ai?')),
+        false,
+      )
+    }
   }
 })

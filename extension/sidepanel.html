@@ -48,18 +48,20 @@
         </label>
         <button id="grab-btn" type="button" class="ghost">抓取当前页链接</button>
         <label class="field"
-          >分析目标
-          <textarea id="goal" rows="3" maxlength="500"></textarea>
-        </label>
-        <label class="field"
           >分析模式
           <select id="mode">
-            <option value="AUTO">自动（AI 识别意图）</option>
-            <option value="GENERAL">通用</option>
-            <option value="LEARNING">学习</option>
-            <option value="REVIEW">审查</option>
-            <option value="CREATION">创作</option>
+            <option value="LEARNING" selected>图文精讲（默认）</option>
+            <option value="GENERAL">极速概览</option>
           </select>
+        </label>
+        <label class="field"
+          >分析目标（可留空）
+          <textarea
+            id="goal"
+            rows="3"
+            maxlength="500"
+            placeholder="输入你想重点提炼的方向；留空则自动按视频类型生成图文精讲或重点概览"
+          ></textarea>
         </label>
         <button id="submit-btn" type="button" class="primary">提交分析</button>
       </section>

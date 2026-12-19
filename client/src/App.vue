@@ -538,43 +538,52 @@
             <p v-if="sidebar.playbackUrl">点击分析结果中的时间戳，可跳转到对应画面</p>
           </div>
           <div v-if="sidebar.type === 'ai' && sidebar.mode === 'compose'" class="agent-composer">
-            <p class="agent-caption">选择分析模式（决定产物形态）</p>
-            <div class="goal-presets agent-mode-row">
+            <div class="mode-segmented" role="tablist" aria-label="分析模式">
               <button
                 v-for="m in analysisModes"
                 :key="m.value"
-                :class="{ active: sidebar.analysisMode === m.value }"
-                @click="sidebar.analysisMode = m.value"
+                type="button"
+                role="tab"
+                :aria-selected="sidebar.analysisMode === m.value"
+                :class="['mode-segment', { active: sidebar.analysisMode === m.value }]"
+                @click="selectAnalysisMode(m.value)"
               >
                 <strong>{{ m.title }}</strong>
                 <span>{{ m.description }}</span>
               </button>
             </div>
-            <p class="agent-caption">告诉 Agent 你希望从视频中得到什么产物</p>
             <p v-if="sidebar.error" class="inline-error" role="alert">{{ sidebar.error }}</p>
             <textarea
               v-model="sidebar.goal"
               aria-label="分析目标"
               maxlength="500"
-              placeholder="例如：梳理核心观点，给出带时间戳的证据和可执行建议（Ctrl / ⌘ + Enter 提交）"
+              placeholder="输入你想重点提炼的方向；留空则自动按视频类型生成图文精讲或重点概览（Ctrl / ⌘ + Enter 提交）"
               @keydown.ctrl.enter.prevent="submitAgent"
               @keydown.meta.enter.prevent="submitAgent"
             ></textarea>
             <p v-if="sidebar.goal.length > 400" class="field-counter">
               已输入 {{ sidebar.goal.length }} / 500 字
             </p>
-            <div class="goal-presets">
-              <button
-                v-for="preset in goalPresets"
-                :key="preset.title"
-                :class="{ active: sidebar.goal === preset.prompt }"
-                @click="sidebar.goal = preset.prompt"
-              >
-                <strong>{{ preset.title }}</strong>
-                <span>{{ preset.description }}</span>
-              </button>
+            <div class="goal-chips" aria-label="快捷提炼方向">
+              <span class="goal-chips-label">快捷方向</span>
+              <div class="goal-chips-list">
+                <button
+                  v-for="chip in goalChips"
+                  :key="chip.title"
+                  type="button"
+                  class="goal-chip"
+                  @click="sidebar.goal = chip.prompt"
+                >
+                  {{ chip.title }}
+                </button>
+              </div>
             </div>
-            <button class="agent-run-btn" :disabled="!sidebar.goal.trim()" @click="submitAgent">
+            <button
+              type="button"
+              class="agent-run-btn"
+              :disabled="sidebar.loading"
+              @click="submitAgent"
+            >
               {{ sidebar.error ? '重新分析' : '开始分析' }}
             </button>
           </div>
@@ -999,13 +1008,14 @@ const fetchList = async ({ notify = false, more = false } = {}) => {
 
 const {
   sidebar,
-  goalPresets,
+  goalChips,
   analysisModes,
   traceStages,
   renderedMarkdown,
   transcribe,
   closeSidebar,
   openAgent,
+  selectAnalysisMode,
   submitAgent,
   startNewAnalysis,
   showDemoResult,
@@ -2584,7 +2594,7 @@ onUnmounted(() => {
 .agent-composer textarea,
 .follow-up-box textarea {
   width: 100%;
-  min-height: 116px;
+  min-height: 96px;
   resize: vertical;
   background: var(--bg-input);
   color: var(--text-primary);
@@ -2612,63 +2622,114 @@ onUnmounted(() => {
   text-align: right;
 }
 
-.goal-presets {
+/* 顶部二选一分段开关 */
+.mode-segmented {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.goal-presets.agent-mode-row {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-}
-
-.goal-presets button {
-  min-height: 76px;
-  padding: 12px;
-  text-align: left;
-  border: 1px solid var(--border-subtle);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
   border-radius: var(--radius-md);
   background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.mode-segment {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 14px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    color 0.18s ease;
 }
 
-.goal-presets strong,
-.goal-presets span {
-  display: block;
-}
-
-.goal-presets strong {
-  margin-bottom: 4px;
-  font-size: 0.88rem;
+.mode-segment strong {
+  font-size: 0.9rem;
   font-weight: 600;
   color: var(--text-primary);
 }
 
-.goal-presets span {
+.mode-segment span {
   font-size: 0.74rem;
-  line-height: 1.45;
+  line-height: 1.35;
   color: var(--text-muted);
 }
 
-.goal-presets button:hover {
-  border-color: var(--border-strong);
+.mode-segment:hover:not(.active) {
   background: var(--bg-surface-3);
 }
 
-.goal-presets button.active {
+.mode-segment.active {
+  background: var(--bg-surface);
   border-color: var(--accent-border);
-  background: var(--accent-soft);
-  box-shadow: 0 0 0 1px var(--accent-border);
+  box-shadow: var(--shadow-sm);
 }
 
-.goal-presets button.active strong {
+.mode-segment.active strong {
   color: var(--accent-hover);
 }
 
-.goal-presets button.active span {
+.mode-segment.active span {
   color: var(--text-secondary);
+}
+
+/* 单行动态快捷胶囊（点击仅填词，无选中态冲突） */
+.goal-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.goal-chips-label {
+  flex-shrink: 0;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.goal-chips-list {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.goal-chip {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.16s ease;
+}
+
+.goal-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  transform: translateY(-1px);
+}
+
+.goal-chip:active {
+  transform: translateY(0);
 }
 
 .agent-run-btn {
@@ -3480,12 +3541,6 @@ onUnmounted(() => {
   }
 }
 
-@media (max-width: 820px) {
-  .goal-presets.agent-mode-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (max-width: 720px) {
   .nav-content {
     padding: 0 16px;
@@ -3538,12 +3593,8 @@ onUnmounted(() => {
   .sidebar-body {
     padding: 18px 16px 36px;
   }
-  .goal-presets,
-  .goal-presets.agent-mode-row {
+  .mode-segmented {
     grid-template-columns: 1fr;
-  }
-  .goal-presets button {
-    min-height: 60px;
   }
   .result-actions {
     justify-content: stretch;

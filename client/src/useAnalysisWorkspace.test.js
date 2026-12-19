@@ -220,3 +220,63 @@ test('follow-up uses JSON and preserves a newer draft', async () => {
   assert.equal(w.sidebar.value.followUp, '第二问')
   assert.match(w.sidebar.value.content, /第一答/)
 })
+
+test('defaults to LEARNING with empty goal, submits neutral goal without calling /analysis/route, and switches chips by mode', async () => {
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(url)
+    return json({ state: 'NOT_STARTED' })
+  }
+  const w = setup()
+  assert.deepEqual(
+    w.analysisModes.map((m) => m.value),
+    ['LEARNING', 'GENERAL'],
+  )
+  await w.openAgent(item)
+  assert.equal(w.sidebar.value.analysisMode, 'LEARNING')
+  assert.equal(w.sidebar.value.goal, '')
+  assert.deepEqual(
+    w.goalChips.value.map((c) => c.title),
+    ['学习笔记', '影视/纪录片精讲', '技术原理与公式', '深度干货拆解'],
+  )
+
+  await w.submitAgent()
+  assert.equal(
+    requests.some((url) => url.includes('/analysis/route')),
+    false,
+  )
+  const submitUrl = requests.find((url) => url.startsWith('/analysis/ai?'))
+  assert.ok(submitUrl)
+  const params = new URLSearchParams(submitUrl.split('?')[1])
+  assert.equal(params.get('mode'), 'LEARNING')
+  assert.equal(params.get('goal'), '按视频内容类型生成结构化图文精讲')
+  assert.equal(w.sidebar.value.goal, '')
+
+  w.startNewAnalysis()
+  w.sidebar.value.goal = '按剧情与主题脉络生成沉浸式图文精讲'
+  w.selectAnalysisMode('LEARNING')
+  assert.equal(w.sidebar.value.goal, '按剧情与主题脉络生成沉浸式图文精讲')
+  w.selectAnalysisMode('GENERAL')
+  assert.equal(w.sidebar.value.analysisMode, 'GENERAL')
+  assert.equal(w.sidebar.value.goal, '')
+  assert.deepEqual(
+    w.goalChips.value.map((c) => c.title),
+    ['核心重点速览', '会议纪要与待办', '步骤与操作手册', '查错与观点核验'],
+  )
+  await w.submitAgent()
+  const generalUrl = requests.filter((url) => url.startsWith('/analysis/ai?')).at(-1)
+  const generalParams = new URLSearchParams(generalUrl.split('?')[1])
+  assert.equal(generalParams.get('mode'), 'GENERAL')
+  assert.equal(generalParams.get('goal'), '提炼视频核心重点与关键时间线')
+})
+
+test('legacy stored modes and pre-v2 drafts normalize cleanly to LEARNING with empty goal', async () => {
+  globalThis.fetch = async () => json({ state: 'NOT_STARTED' })
+  localStorage.setItem('vidmind:goal::guest:7', '理解视频核心内容，提炼关键结论')
+  localStorage.setItem('vidmind:mode::guest:7', 'GENERAL')
+  localStorage.setItem('vidmind:v2:mode::guest:7', 'REVIEW')
+  const w = setup()
+  await w.openAgent(item)
+  assert.equal(w.sidebar.value.analysisMode, 'LEARNING')
+  assert.equal(w.sidebar.value.goal, '')
+})
