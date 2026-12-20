@@ -111,11 +111,25 @@ public record AnalysisResult(
 
     if (!conclusions.isEmpty() || !evidence.isEmpty()) {
       result
-          .append("\n<details>\n<summary>展开查看：Claim 级时间戳证据核验清单（")
+          .append("\n<details>\n<summary>展开查看：时间线与 Claim 级时间戳证据核验清单（")
           .append(conclusions.size())
           .append(" 条结论 · ")
           .append(evidence.size())
           .append(" 条原始引文）</summary>\n\n");
+      if (!evidence.isEmpty()) {
+        result.append("### 关键时间线\n");
+        evidence.stream()
+            .sorted(java.util.Comparator.comparingLong(Evidence::timestampMs))
+            .forEach(
+                item ->
+                    result
+                        .append("- [")
+                        .append(formatTime(item.timestampMs()))
+                        .append("] ")
+                        .append(item.claim().isBlank() ? item.content() : item.claim())
+                        .append('\n'));
+        result.append('\n');
+      }
       if (!conclusions.isEmpty()) {
         result.append("### 原子核验结论\n");
         conclusions.forEach(item -> result.append("- ").append(item).append('\n'));

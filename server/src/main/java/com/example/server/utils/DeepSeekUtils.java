@@ -2,6 +2,7 @@ package com.example.server.utils;
 
 import com.example.server.dto.AgentState;
 import com.example.server.dto.AnalysisResult;
+import com.example.server.dto.DocumentAgentDtos;
 import com.example.server.dto.ModeClassification;
 import com.example.server.dto.VideoChunk;
 import com.example.server.dto.VideoContext;
@@ -150,6 +151,214 @@ public class DeepSeekUtils {
     this.modelTimeoutMs = TimeUnit.SECONDS.toMillis(timeoutSeconds);
     this.inputPricePerMillion = inputPricePerMillion;
     this.outputPricePerMillion = outputPricePerMillion;
+  }
+
+  /** 文档优先规划器：只吃全片 5 分钟分层目录（低 Token 全局视野），输出视频题材枚举、范围策略与自适应不定长章节蓝图。 */
+  public AgentState.AgentPlan planDocument(
+      String userGoal,
+      String modeDisplayName,
+      String modePlanInstruction,
+      List<DocumentAgentDtos.DirectoryEntry> directory,
+      long totalDurationMs,
+      int maxChapters) {
+    try {
+      String prompt =
+          """
+                    你是 VidMind 的 Document Planner。先通览全片分层目录，再输出一份可直接驱动分章撰稿的结构化文档蓝图。
+                    规则：
+                    1. videoGenre 必须从以下四个枚举中选一个：
+                       - TUTORIAL：课程、技术教学、算法/公式推导、知识科普；
+                       - NARRATIVE：影视解说、纪录片、故事/案件还原、历史叙事；
+                       - CONVERSATION：人物访谈、播客对谈、会议讨论；
+                       - PRACTICAL：操作教程、产品评测、排错实战、方法论拆解。
+                    2. scopeStrategy 必须二选一：
+                       - FULL_VIDEO：用户留空或要求全片精讲/概览，章节应完整覆盖全片主线；
+                       - FOCUSED_QUERY：用户明确只问局部某个概念/问题，章节只覆盖相关时间窗并给出 retrievalQueries。
+                    3. chapters 数量按视频真实话题转换自然切分（1 到 %d 章，短片 1-2 章即可，绝不为了凑数硬拆，也不要把大段不同话题硬塞成一章）；每章的 startMs/endMs 必须落在 [0, %d] 内且按时间升序。
+                    4. includeFrames 表示本节是否存在值得配图的架构图/PPT/板书/代码或名场面画面。
+                    只返回合法 JSON：
+                    {
+                      "docTitle": "面向读者的文档标题",
+                      "understoodGoal": "一句话明确本次成稿目标",
+                      "videoGenre": "TUTORIAL",
+                      "writingGuideline": "结合模式与题材的简短写作风格指导（不超过80字）",
+                      "scopeStrategy": "FULL_VIDEO",
+                      "chapters": [
+                        {
+                          "heading": "章节小标题（不含序号和时间戳）",
+                          "focus": "本节需要写透的核心内容",
+                          "startMs": 0,
+                          "endMs": 300000,
+                          "retrievalQueries": [],
+                          "includeFrames": true
+                        }
+                      ]
+                    }
+                    分析模式：%s
+                    用户目标：%s
+                    视频总时长(ms)：%d
+                    全片分层目录：
+                    """
+                  .formatted(
+                      Math.max(1, maxChapters),
+                      Math.max(1L, totalDurationMs),
+                      modeDisplayName == null ? "图文精讲" : modeDisplayName,
+                      userGoal,
+                      Math.max(0L, totalDurationMs))
+              + objectMapper.writeValueAsString(directory)
+              + modeSuffix("模式补充规划要求：", modePlanInstruction);
+      return structuredChat("DOCUMENT_PLANNER", prompt, AgentState.AgentPlan.class);
+    } catch (Exception e) {
+      AgentExecutionBudget.propagateCancellation(e);
+      throw new IllegalStateException("文档蓝图规划失败", e);
+    }
+  }
+
+  /** 文档优先单章撰稿器：只接收本章节精准 60 秒证据，极简输出正文 Markdown 与同源底层证据锚点。 */
+  public DocumentAgentDtos.ChapterOutput executeChapter(
+      AgentState.AgentPlan plan,
+      AgentState.ChapterPlan chapter,
+      int chapterIndex,
+      int totalChapters,
+      VideoContext chapterContext,
+      String modeExecuteInstruction) {
+    try {
+      String prompt =
+          """
+                    你是 VidMind 的章节撰稿 Executor。请严格基于本章节提供的 ASR、OCR 与关键帧撰写一份可直接阅读的高质量图文笔记正文，并同步产出同源证据锚点。
+                    规则：
+                    1. bodyMarkdown（直接面向读者阅读的正文，不要重复输出本节 ### 大标题，不要捏造视频之外的事实）：
+                       - 遵循写作风格指导与视频题材（%s）：教程/技术类可按需使用自然段落、对比表格、代码块、LaTeX 公式（$...$/$$...$$）与引用块避坑提示；影视/纪录片/访谈类侧重叙事推进与细节解读，严禁硬凑公式；
+                       - 配图规范：若本节需要配图且 segments[].evidenceFrames 中存在形如 "185000|evidence-frames/..." 的真实关键帧，挑选 1 到 2 张最有价值的画面，独占一行插入 [[frame:MM:SS|简短画面说明]]（只用真实存在的时间点附近）；
+                       - 仅在关键转折处轻度附 [MM:SS] 时间戳，保持阅读连贯流畅；不要输出大纲/看点/延伸建议/自测题。
+                    2. evidenceAnchors（本节 2 到 4 条最核心的原子事实锚点，与正文同源）：
+                       - 每条 claim 只陈述单个时间段内的一个核心事实，绝不跨段拼接；
+                       - timestampMs 必须落在输入分段内，source 仅允许 ASR、OCR 或 ASR+OCR；
+                       - quote 必须直接摘自原始片段（ASR+OCR 用「语音原文 / 单帧文字」格式）。
+                    只返回合法 JSON：
+                    {
+                      "bodyMarkdown": "本节面向读者的图文正文 Markdown",
+                      "evidenceAnchors": [
+                        {"claim": "核心原子事实", "timestampMs": 120000, "source": "ASR", "quote": "原始片段摘录"}
+                      ]
+                    }
+                    文档标题：%s
+                    写作风格指导：%s
+                    当前章节（第 %d / %d 章）：%s
+                    本节核心焦点：%s
+                    本节是否建议配图：%s
+                    本节原始证据（VideoContext）：
+                    """
+                  .formatted(
+                      plan.videoGenre().isBlank() ? "TUTORIAL" : plan.videoGenre(),
+                      plan.docTitle().isBlank() ? plan.understoodGoal() : plan.docTitle(),
+                      plan.writingGuideline(),
+                      chapterIndex + 1,
+                      totalChapters,
+                      chapter.heading(),
+                      chapter.focus(),
+                      chapter.includeFrames())
+              + objectMapper.writeValueAsString(chapterContext)
+              + modeSuffix("模式正文要求：", modeExecuteInstruction);
+      return structuredChat("CHAPTER_EXECUTOR", prompt, DocumentAgentDtos.ChapterOutput.class);
+    } catch (Exception e) {
+      AgentExecutionBudget.propagateCancellation(e);
+      throw new IllegalStateException("章节撰稿失败: " + chapter.heading(), e);
+    }
+  }
+
+  /** 极轻量文档头尾汇总：仅吃各章标题与已核验锚点，产出简短开篇导读，并仅为教学/实操类在底部按需生成易错点与自测题。 */
+  public DocumentAgentDtos.DocumentTail synthesizeDocumentTail(
+      AgentState.AgentPlan plan,
+      List<DocumentAgentDtos.ChapterDraft> chapters,
+      String modeDisplayName,
+      String userGoal,
+      boolean includeStudyExtras) {
+    try {
+      var digest =
+          chapters.stream()
+              .map(
+                  c ->
+                      java.util.Map.of(
+                          "heading",
+                          c.heading(),
+                          "claims",
+                          c.evidenceAnchors().stream()
+                              .map(DocumentAgentDtos.EvidenceAnchor::claim)
+                              .toList()))
+              .toList();
+      String extrasRule =
+          includeStudyExtras
+              ? "因本视频属于学习教程/实操类（或用户明确要求），请基于上述已核验事实在 pitfalls 中提炼 2 到 4 条高频易错/避坑点，并在 quiz 中出 2 到 4 道自测题（每题一行含题目、答案与简短解析）；严禁编造事实之外的内容。"
+              : "本视频不属于学习考核类或当前为极速概览，pitfalls 与 quiz 必须严格返回空数组 []。";
+      String prompt =
+          """
+                    你是 VidMind 的文档编辑。请基于以下各章节标题与已核验事实，补齐简短开篇导读及底部学习模块。
+                    1. intro：2 到 3 句精炼导读，点明文档核心主旨与阅读收获（不要加标题）。
+                    2. %s
+                    只返回合法 JSON：
+                    {
+                      "intro": "简短开篇导读",
+                      "pitfalls": [],
+                      "quiz": []
+                    }
+                    模式：%s
+                    题材：%s
+                    用户目标：%s
+                    各章节已核验要点：
+                    """
+                  .formatted(extrasRule, modeDisplayName, plan.videoGenre(), userGoal)
+              + objectMapper.writeValueAsString(digest);
+      return structuredChat("DOCUMENT_TAIL", prompt, DocumentAgentDtos.DocumentTail.class);
+    } catch (Exception e) {
+      AgentExecutionBudget.propagateCancellation(e);
+      throw new IllegalStateException("文档头尾汇总失败", e);
+    }
+  }
+
+  /** 第二级 Verify-and-Patch Critic：仅审第一级漏斗筛出的 1~5 条高危句，直接输出精准局部替换/删除补丁。 */
+  public DocumentAgentDtos.VerifyPatchResponse verifyAndPatchChapter(
+      AgentState.ChapterPlan chapter,
+      List<DocumentAgentDtos.SuspectSentence> suspects,
+      VideoContext supplementedContext) {
+    try {
+      String prompt =
+          """
+                    你是 VidMind 的 Verify-and-Patch Critic。以下句子在规则核验中被标记为高风险疑似幻觉句（如数字、术语或引文未在原文直接匹配）。
+                    请严格对照提供的原始 ASR 与 OCR 证据，对每条高危句做出独立核验并直接给出最小化局部补丁：
+                    - verdict 仅允许：ENTAILED（原片证据充分支持，含同义等价表达）、CONTRADICTED（与原片事实/数字矛盾）、INSUFFICIENT（原片未提及、属于模型脑补）；
+                    - action 仅允许：
+                      * KEEP（仅当 verdict=ENTAILED 时使用，正文不动）；
+                      * REPLACE（当 verdict=CONTRADICTED 或需要改为保守准确表述时使用，在 replacement 中给出严格基于原文修正后的替换句）；
+                      * REMOVE（当 verdict=INSUFFICIENT 且该句为无依据脑补时使用，删除该句）。
+                    - sentence 字段必须原样复制输入的 suspect.sentence，不得改动任何字符。
+                    只返回合法 JSON：
+                    {
+                      "actions": [
+                        {
+                          "sentence": "原样复制输入的高危句",
+                          "verdict": "CONTRADICTED",
+                          "action": "REPLACE",
+                          "replacement": "依据原文修正后的句子",
+                          "rationale": "简短核验依据"
+                        }
+                      ]
+                    }
+                    当前章节：%s（焦点：%s）
+                    待核验高危句列表：
+                    """
+                  .formatted(chapter.heading(), chapter.focus())
+              + objectMapper.writeValueAsString(suspects)
+              + """
+
+                    原始视频证据（已补齐相邻分段）：
+                    """
+              + objectMapper.writeValueAsString(supplementedContext);
+      return structuredChat("CRITIC_PATCH", prompt, DocumentAgentDtos.VerifyPatchResponse.class);
+    } catch (Exception e) {
+      AgentExecutionBudget.propagateCancellation(e);
+      throw new IllegalStateException("局部核验与修补失败: " + chapter.heading(), e);
+    }
   }
 
   /** 兼容旧调用方:无模式指令 = 通用规划,prompt 与引入模式前逐字节一致。 */

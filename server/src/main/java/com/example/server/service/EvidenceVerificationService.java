@@ -147,6 +147,11 @@ public class EvidenceVerificationService {
       java.util.regex.Pattern.compile(
           "(?:(?<![一二两三四五六七八九十百千])[一二三四五六七八九十百千]{2,}|(?<![一二两三四五六七八九十百千])零|[一二三四五六七八九十](?![下起直般定切致些边样概向贯律味旁瞬旦经再])|两(?=[个份次层种倍行列维张步段条项]))");
 
+  /** 提取并归一化文本中的阿拉伯数字与中文口语数字（供三级漏斗 Critic 复用同一套防误报规则）。 */
+  java.util.List<String> extractNumbers(String text) {
+    return numbers(text);
+  }
+
   private java.util.List<String> numbers(String text) {
     String normalized = normalizeChineseNumerals(text);
     return NUMBER.matcher(normalized).results().map(java.util.regex.MatchResult::group).toList();

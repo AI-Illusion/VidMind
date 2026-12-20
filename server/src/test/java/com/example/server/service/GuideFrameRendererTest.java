@@ -80,13 +80,13 @@ class GuideFrameRendererTest {
   }
 
   @Test
-  void adaptiveLearningProfileRequiresOnlyOutlineAndKeypointsAndHidesEmptySections() {
+  void documentFirstLearningProfileAllowsPureGuideAndPlacesTimelineInBottomFold() {
     var registry = new com.example.server.service.mode.ModeRegistry();
     var learning = registry.of(com.example.server.dto.AnalysisMode.LEARNING);
     var general = registry.of(com.example.server.dto.AnalysisMode.GENERAL);
 
     assertEquals("图文精讲", learning.displayName());
-    assertEquals(List.of("outline", "keypoints"), learning.requiredSectionKeys());
+    assertEquals(List.of(), learning.requiredSectionKeys());
     assertEquals("极速概览", general.displayName());
     assertEquals(List.of(), general.requiredSectionKeys());
 
@@ -99,20 +99,19 @@ class GuideFrameRendererTest {
                     120_000, "ASR", "库珀进入五维超立方体并通过手表指针传递引力数据", "库珀通过五维空间向墨菲传递量子数据")),
             List.of(),
             List.of(
-                new AnalysisResult.Section("outline", "脉络大纲", List.of("00:00 启程与虫洞穿越")),
-                new AnalysisResult.Section("keypoints", "核心看点", List.of("时间膨胀与亲情伏笔")),
                 new AnalysisResult.Section("quiz", "自测题", List.of()),
-                new AnalysisResult.Section("pitfalls", "易错点", List.of("   "))),
-            "### 剧情主线\n\n故事从地球沙尘暴危机展开。\n");
+                new AnalysisResult.Section("pitfalls", "高频易错点", List.of("   "))),
+            "### [00:00] 剧情主线\n\n故事从地球沙尘暴危机展开。\n");
 
     assertTrue(AgentLoopService.isResultValid(movieRecap, learning));
-    assertEquals(2, movieRecap.sections().size());
+    assertEquals(0, movieRecap.sections().size());
 
     String guideMarkdown = movieRecap.toMarkdown();
-    assertTrue(guideMarkdown.contains("## 脉络大纲"));
-    assertTrue(guideMarkdown.contains("## 核心看点"));
+    assertTrue(guideMarkdown.contains("### [00:00] 剧情主线"));
+    assertTrue(guideMarkdown.contains("### 关键时间线"));
+    assertTrue(guideMarkdown.contains("时间线与 Claim 级时间戳证据核验清单"));
     assertFalse(guideMarkdown.contains("## 自测题"));
-    assertFalse(guideMarkdown.contains("## 易错点"));
+    assertFalse(guideMarkdown.contains("## 高频易错点"));
 
     AnalysisResult structuredOnly =
         new AnalysisResult(

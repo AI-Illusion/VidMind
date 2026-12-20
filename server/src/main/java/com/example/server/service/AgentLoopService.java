@@ -1,27 +1,38 @@
 package com.example.server.service;
 
+import com.example.server.config.TraceScope;
 import com.example.server.dto.AgentState;
 import com.example.server.dto.AnalysisMode;
 import com.example.server.dto.AnalysisResult;
+import com.example.server.dto.DocumentAgentDtos;
 import com.example.server.dto.TaskStage;
 import com.example.server.dto.TaskStatus;
 import com.example.server.dto.VideoContext;
 import com.example.server.service.mode.ModeProfile;
 import com.example.server.utils.DeepSeekUtils;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-/** 受控 Agent 编排器：恢复状态、执行一轮分析、校验证据，再决定结束还是补跑。 */
+/** 受控 Agent 编排器：支持文档优先不定长分章并发 + 三级漏斗 Verify-and-Patch Critic，并向后兼容旧契约。 */
 @Service
 public class AgentLoopService {
 
   private static final Logger log = LoggerFactory.getLogger(AgentLoopService.class);
-  private static final int MAX_PLAN_TASKS = 5;
+  private static final int MAX_PLAN_TASKS = 12;
+  private static final int CHAPTER_CONCURRENCY = 3;
 
   private final DeepSeekUtils deepSeekUtils;
   private final LongVideoContextService longVideoContextService;
@@ -29,6 +40,7 @@ public class AgentLoopService {
   private final AgentTelemetry telemetry;
   private final EvidenceVerificationService evidenceVerificationService;
   private final TaskEventService taskEventService;
+  private final DocumentCriticService documentCriticService;
   private final int maxRounds;
   private final long maxDurationMs;
   private final long maxEstimatedTokens;
@@ -41,6 +53,34 @@ public class AgentLoopService {
       AgentTelemetry telemetry,
       EvidenceVerificationService evidenceVerificationService,
       TaskEventService taskEventService,
+      int maxRounds,
+      long maxDurationMs,
+      long maxEstimatedTokens,
+      double maxEstimatedCost) {
+    this(
+        deepSeekUtils,
+        longVideoContextService,
+        checkpointService,
+        telemetry,
+        evidenceVerificationService,
+        taskEventService,
+        new DocumentCriticService(
+            evidenceVerificationService, longVideoContextService, deepSeekUtils, telemetry),
+        maxRounds,
+        maxDurationMs,
+        maxEstimatedTokens,
+        maxEstimatedCost);
+  }
+
+  @Autowired
+  public AgentLoopService(
+      DeepSeekUtils deepSeekUtils,
+      LongVideoContextService longVideoContextService,
+      AgentCheckpointService checkpointService,
+      AgentTelemetry telemetry,
+      EvidenceVerificationService evidenceVerificationService,
+      TaskEventService taskEventService,
+      DocumentCriticService documentCriticService,
       @Value("${agent.budget.max-rounds:2}") int maxRounds,
       @Value("${agent.budget.max-duration-ms:120000}") long maxDurationMs,
       @Value("${agent.budget.max-estimated-tokens:50000}") long maxEstimatedTokens,
@@ -51,6 +91,7 @@ public class AgentLoopService {
     this.telemetry = telemetry;
     this.evidenceVerificationService = evidenceVerificationService;
     this.taskEventService = taskEventService;
+    this.documentCriticService = documentCriticService;
     if (maxRounds < 1 || maxDurationMs < 1 || maxEstimatedTokens < 1 || maxEstimatedCost < 0) {
       throw new IllegalArgumentException("Agent 终止预算配置无效");
     }
@@ -125,6 +166,27 @@ public class AgentLoopService {
               savedState.goal(), savedState.plan(), savedState.result(), savedState.critique(), 0);
     }
 
+    // 文档优先（Document-First）主路径：LEARNING / GENERAL 模式走“分层目录规划 → 不定长章节并发撰稿 → 三级漏斗微创修补”；
+    // 兼容模式（REVIEW / CREATION）、用户自定义纯文本任务修订及旧单测 Mock 自动回落至传统闭环。
+    boolean hasSavedLegacyDraft =
+        savedState != null
+            && savedState.result() != null
+            && savedState.critique() == null
+            && savedState.round() > 0;
+    AgentState.AgentPlan existingPlan =
+        mediaId == null
+            ? null
+            : checkpointService.loadPlan(mediaId, context.userGoal(), modeOf(profile));
+    if (!hasSavedLegacyDraft
+        && isDocumentMode(profile)
+        && (existingPlan == null || existingPlan.hasChapters())) {
+      AgentState.AgentPlan documentPlan =
+          resolveDocumentPlan(mediaId, context, existingPlan, profile);
+      if (documentPlan != null && documentPlan.hasChapters()) {
+        return runDocumentPipeline(mediaId, context, documentPlan, profile, runStartedNanos);
+      }
+    }
+
     VideoContext relevantContext = longVideoContextService.selectRelevant(mediaId, context);
     AgentState.AgentPlan plan = resolvePlan(mediaId, relevantContext, savedState, profile);
     checkBudget(runStartedNanos, "Planner");
@@ -183,6 +245,356 @@ public class AgentLoopService {
     validateResult(state.result(), profile);
     if (mediaId != null) checkpointService.saveResult(mediaId, state, modeOf(profile));
     return state;
+  }
+
+  private boolean isDocumentMode(ModeProfile profile) {
+    AnalysisMode mode = modeOf(profile);
+    return mode == AnalysisMode.LEARNING || mode == AnalysisMode.GENERAL;
+  }
+
+  /** 按视频总时长动态计算章节防失控上限：最小 2 章、最大 12 章，不硬绑 1~5。 */
+  static int maxChaptersFor(VideoContext context) {
+    if (context == null || context.segments().isEmpty()) return 2;
+    long endMs = context.segments().get(context.segments().size() - 1).endMs();
+    double minutes = Math.max(1.0, endMs / 60_000.0);
+    int computed = (int) Math.ceil(minutes / 5.0) + 1;
+    return Math.max(2, Math.min(MAX_PLAN_TASKS, computed));
+  }
+
+  private AgentState.AgentPlan resolveDocumentPlan(
+      Long mediaId, VideoContext context, AgentState.AgentPlan existingPlan, ModeProfile profile) {
+    if (existingPlan != null && existingPlan.hasChapters()) {
+      return existingPlan;
+    }
+    List<DocumentAgentDtos.DirectoryEntry> directory =
+        longVideoContextService.buildDirectory(mediaId, context);
+    long totalDurationMs =
+        context.segments().isEmpty()
+            ? 0L
+            : context.segments().get(context.segments().size() - 1).endMs();
+    int maxChapters = maxChaptersFor(context);
+    AgentState.AgentPlan rawPlan =
+        deepSeekUtils.planDocument(
+            context.userGoal(),
+            profileDisplayName(profile),
+            planInstruction(profile),
+            directory,
+            totalDurationMs,
+            maxChapters);
+    if (rawPlan == null || !rawPlan.hasChapters()) {
+      return null;
+    }
+    AgentState.AgentPlan normalized =
+        normalizeDocumentPlan(rawPlan, context, totalDurationMs, maxChapters);
+    if (mediaId != null) {
+      checkpointService.savePlan(mediaId, context.userGoal(), modeOf(profile), normalized);
+    }
+    return normalized;
+  }
+
+  private AgentState.AgentPlan normalizeDocumentPlan(
+      AgentState.AgentPlan raw, VideoContext context, long totalDurationMs, int maxChapters) {
+    long safeEnd = Math.max(1L, totalDurationMs);
+    List<AgentState.ChapterPlan> cleaned = new ArrayList<>();
+    for (AgentState.ChapterPlan chapter : raw.chapters()) {
+      if (chapter == null || (chapter.heading().isBlank() && chapter.focus().isBlank())) continue;
+      if (cleaned.size() >= maxChapters) break;
+      long start = Math.max(0L, Math.min(chapter.startMs(), safeEnd));
+      long end = chapter.endMs() <= start ? safeEnd : Math.min(chapter.endMs(), safeEnd);
+      String heading =
+          chapter.heading().isBlank() ? ("核心主题 " + (cleaned.size() + 1)) : chapter.heading();
+      String focus = chapter.focus().isBlank() ? heading : chapter.focus();
+      cleaned.add(
+          new AgentState.ChapterPlan(
+              heading, focus, start, end, chapter.retrievalQueries(), chapter.includeFrames()));
+    }
+    if (cleaned.isEmpty()) {
+      cleaned.add(
+          new AgentState.ChapterPlan("核心内容精讲", context.userGoal(), 0L, safeEnd, List.of(), true));
+    }
+    String genre =
+        switch (raw.videoGenre()) {
+          case "TUTORIAL", "NARRATIVE", "CONVERSATION", "PRACTICAL" -> raw.videoGenre();
+          default -> "TUTORIAL";
+        };
+    String scope = "FOCUSED_QUERY".equals(raw.scopeStrategy()) ? "FOCUSED_QUERY" : "FULL_VIDEO";
+    String docTitle = raw.docTitle().isBlank() ? context.userGoal() : raw.docTitle();
+    String understood = raw.understoodGoal().isBlank() ? docTitle : raw.understoodGoal();
+    return new AgentState.AgentPlan(
+        understood, List.of(), docTitle, genre, raw.writingGuideline(), scope, cleaned);
+  }
+
+  /** 文档优先核心闭环：目录规划 → 按章精准加载证据 → 虚拟线程并发撰稿 → 三级漏斗微创修补 → 装配文档与底端折叠时间线。 */
+  private AgentState runDocumentPipeline(
+      Long mediaId,
+      VideoContext fullContext,
+      AgentState.AgentPlan plan,
+      ModeProfile profile,
+      long runStartedNanos) {
+    checkBudget(runStartedNanos, "Planner");
+    List<AgentState.ChapterPlan> chapters = plan.chapters();
+    publishStage(
+        mediaId,
+        fullContext.userGoal(),
+        modeOf(profile),
+        "Planner 已完成题材定性（" + plan.videoGenre() + "）与 " + chapters.size() + " 章蓝图规划",
+        TaskStage.PLAN_COMPLETED);
+
+    List<VideoContext> chapterContexts = new ArrayList<>(chapters.size());
+    for (AgentState.ChapterPlan chapter : chapters) {
+      chapterContexts.add(
+          longVideoContextService.selectChapterContext(
+              mediaId, fullContext, chapter, plan.scopeStrategy()));
+    }
+
+    publishStage(
+        mediaId,
+        fullContext.userGoal(),
+        modeOf(profile),
+        "Executor 正在并发撰写 " + chapters.size() + " 个章节的图文正文",
+        TaskStage.EXECUTOR_STARTED);
+    List<DocumentAgentDtos.ChapterDraft> drafts =
+        executeChaptersConcurrently(plan, chapters, chapterContexts, profile);
+    checkBudget(runStartedNanos, "Executor");
+    publishStage(
+        mediaId,
+        fullContext.userGoal(),
+        modeOf(profile),
+        "各章节草稿已就绪，开始三级漏斗核验与局部修补",
+        TaskStage.EXECUTOR_COMPLETED);
+
+    publishStage(
+        mediaId,
+        fullContext.userGoal(),
+        modeOf(profile),
+        "Critic 正在扫描正文高危句与时间戳证据",
+        TaskStage.CRITIC_STARTED);
+    DocumentCriticService.ReviewOutcome reviewed =
+        documentCriticService.reviewAll(plan, fullContext, drafts, chapterContexts);
+    checkBudget(runStartedNanos, "Critic");
+    telemetry.incrementCurrent("criticRounds", 1);
+    if (reviewed.critique().passed()) {
+      telemetry.incrementCurrent("criticPassed", 1);
+    }
+
+    boolean includeStudyExtras = shouldIncludeStudyExtras(plan, profile, fullContext.userGoal());
+    DocumentAgentDtos.DocumentTail tail =
+        synthesizeTailSafely(
+            plan, reviewed.chapters(), profile, fullContext.userGoal(), includeStudyExtras);
+
+    AnalysisResult finalResult =
+        assembleDocumentResult(plan, fullContext, reviewed.chapters(), tail);
+    validateResult(finalResult, profile);
+
+    AgentState finalState =
+        new AgentState(fullContext.userGoal(), plan, finalResult, reviewed.critique(), 1);
+    if (mediaId != null) {
+      checkpointService.saveCriticState(mediaId, finalState, modeOf(profile));
+      checkpointService.saveResult(mediaId, finalState, modeOf(profile));
+      if (reviewed.critique().passed()) {
+        publishStage(
+            mediaId,
+            fullContext.userGoal(),
+            modeOf(profile),
+            "三级核验通过，正在输出图文文档",
+            TaskStage.CRITIC_PASSED);
+      } else {
+        publishStage(
+            mediaId,
+            fullContext.userGoal(),
+            modeOf(profile),
+            "核验完成（保留局部待复核提示），正在输出图文文档",
+            TaskStage.ANALYSIS_COMPLETED_WITH_WARNINGS);
+      }
+    }
+    return finalState;
+  }
+
+  private List<DocumentAgentDtos.ChapterDraft> executeChaptersConcurrently(
+      AgentState.AgentPlan plan,
+      List<AgentState.ChapterPlan> chapters,
+      List<VideoContext> chapterContexts,
+      ModeProfile profile) {
+    if (chapters.size() == 1) {
+      return List.of(
+          executeSingleChapter(plan, chapters.get(0), 0, 1, chapterContexts.get(0), profile));
+    }
+    Long deadline = AgentExecutionBudget.captureDeadlineNanos();
+    String traceId = telemetry.currentTraceId();
+    String traceparent = TraceScope.current();
+    Semaphore semaphore = new Semaphore(CHAPTER_CONCURRENCY);
+    AtomicBoolean aborted = new AtomicBoolean(false);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      List<Future<DocumentAgentDtos.ChapterDraft>> futures = new ArrayList<>(chapters.size());
+      for (int i = 0; i < chapters.size(); i++) {
+        int idx = i;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try (var ignoredBudget = AgentExecutionBudget.inherit(deadline);
+                      var ignoredTelemetry = telemetry.bindScope(traceId);
+                      var ignoredTrace = TraceScope.propagate(traceparent)) {
+                    if (aborted.get()) {
+                      throw new IllegalStateException("章节并发撰稿因其他章节失败而中止");
+                    }
+                    semaphore.acquire();
+                    try {
+                      if (aborted.get()) {
+                        throw new IllegalStateException("章节并发撰稿因其他章节失败而中止");
+                      }
+                      return executeSingleChapter(
+                          plan,
+                          chapters.get(idx),
+                          idx,
+                          chapters.size(),
+                          chapterContexts.get(idx),
+                          profile);
+                    } finally {
+                      semaphore.release();
+                    }
+                  } catch (RuntimeException e) {
+                    aborted.set(true);
+                    throw e;
+                  }
+                }));
+      }
+      List<DocumentAgentDtos.ChapterDraft> drafts = new ArrayList<>(futures.size());
+      try {
+        for (Future<DocumentAgentDtos.ChapterDraft> future : futures) {
+          drafts.add(future.get());
+        }
+        return drafts;
+      } catch (Exception e) {
+        aborted.set(true);
+        futures.forEach(f -> f.cancel(true));
+        AgentExecutionBudget.propagateCancellation(e);
+        if (e.getCause() instanceof RuntimeException runtime) throw runtime;
+        throw new IllegalStateException("并发章节撰稿失败", e);
+      }
+    }
+  }
+
+  private DocumentAgentDtos.ChapterDraft executeSingleChapter(
+      AgentState.AgentPlan plan,
+      AgentState.ChapterPlan chapter,
+      int index,
+      int total,
+      VideoContext chapterContext,
+      ModeProfile profile) {
+    DocumentAgentDtos.ChapterOutput out =
+        deepSeekUtils.executeChapter(
+            plan, chapter, index, total, chapterContext, executeInstruction(profile));
+    String body = out == null ? "" : out.bodyMarkdown();
+    List<DocumentAgentDtos.EvidenceAnchor> anchors =
+        out == null ? List.of() : out.evidenceAnchors();
+    return new DocumentAgentDtos.ChapterDraft(
+        index, chapter.heading(), chapter.startMs(), chapter.endMs(), body, anchors);
+  }
+
+  private boolean shouldIncludeStudyExtras(
+      AgentState.AgentPlan plan, ModeProfile profile, String userGoal) {
+    String goal = userGoal == null ? "" : userGoal;
+    boolean explicitlyAsked =
+        goal.contains("自测")
+            || goal.contains("易错")
+            || goal.contains("避坑")
+            || goal.contains("习题")
+            || goal.contains("学习笔记");
+    if (explicitlyAsked) return true;
+    if (modeOf(profile) != AnalysisMode.LEARNING) return false;
+    return "TUTORIAL".equals(plan.videoGenre()) || "PRACTICAL".equals(plan.videoGenre());
+  }
+
+  private DocumentAgentDtos.DocumentTail synthesizeTailSafely(
+      AgentState.AgentPlan plan,
+      List<DocumentAgentDtos.ChapterDraft> chapters,
+      ModeProfile profile,
+      String userGoal,
+      boolean includeStudyExtras) {
+    try {
+      DocumentAgentDtos.DocumentTail tail =
+          deepSeekUtils.synthesizeDocumentTail(
+              plan, chapters, profileDisplayName(profile), userGoal, includeStudyExtras);
+      return tail == null ? new DocumentAgentDtos.DocumentTail("", List.of(), List.of()) : tail;
+    } catch (RuntimeException e) {
+      AgentExecutionBudget.propagateCancellation(e);
+      log.warn("document_tail_synthesis_skipped reason={}", e.getMessage());
+      return new DocumentAgentDtos.DocumentTail("", List.of(), List.of());
+    }
+  }
+
+  private AnalysisResult assembleDocumentResult(
+      AgentState.AgentPlan plan,
+      VideoContext fullContext,
+      List<DocumentAgentDtos.ChapterDraft> chapters,
+      DocumentAgentDtos.DocumentTail tail) {
+    StringBuilder guide = new StringBuilder();
+    if (tail != null && !tail.intro().isBlank()) {
+      guide.append(tail.intro()).append("\n\n");
+    }
+    Map<String, AnalysisResult.Evidence> dedupEvidence = new LinkedHashMap<>();
+    List<String> conclusions = new ArrayList<>();
+    for (int i = 0; i < chapters.size(); i++) {
+      DocumentAgentDtos.ChapterDraft chapter = chapters.get(i);
+      if (i > 0) guide.append("\n\n");
+      guide
+          .append("### [")
+          .append(formatTimestamp(chapter.startMs()))
+          .append("] ")
+          .append(chapter.heading())
+          .append("\n\n")
+          .append(chapter.bodyMarkdown());
+      for (DocumentAgentDtos.EvidenceAnchor anchor : chapter.evidenceAnchors()) {
+        if (anchor.claim().isBlank() || anchor.quote().isBlank()) continue;
+        if (!dedupEvidence.containsKey(anchor.claim())) {
+          conclusions.add(anchor.claim());
+          dedupEvidence.put(
+              anchor.claim(),
+              new AnalysisResult.Evidence(
+                  anchor.timestampMs(), anchor.source(), anchor.quote(), anchor.claim()));
+        }
+      }
+    }
+    // 兜底保障：若个别短片章节锚点被过滤为空，从全片首段有效转写/OCR补一条真实引文满足结构契约。
+    if (conclusions.isEmpty() && !fullContext.segments().isEmpty()) {
+      VideoContext.VideoSegment first = fullContext.segments().get(0);
+      String quote =
+          !first.transcript().isBlank()
+              ? first.transcript()
+              : (first.ocrTexts().isEmpty() ? plan.understoodGoal() : first.ocrTexts().get(0));
+      String source = !first.transcript().isBlank() ? "ASR" : "OCR";
+      String claim = quote.length() > 120 ? quote.substring(0, 120) : quote;
+      conclusions.add(claim);
+      dedupEvidence.put(claim, new AnalysisResult.Evidence(first.startMs(), source, quote, claim));
+    }
+
+    // 底部按需保留 pitfalls 与 quiz（影视/纪录片或极速概览默认留空，不渲染占位）
+    List<AnalysisResult.Section> bottomSections = new ArrayList<>();
+    if (tail != null && !tail.pitfalls().isEmpty()) {
+      bottomSections.add(new AnalysisResult.Section("pitfalls", "高频易错点", tail.pitfalls()));
+    }
+    if (tail != null && !tail.quiz().isEmpty()) {
+      bottomSections.add(new AnalysisResult.Section("quiz", "自测题", tail.quiz()));
+    }
+    String title = plan.docTitle().isBlank() ? plan.understoodGoal() : plan.docTitle();
+    return new AnalysisResult(
+        title,
+        conclusions,
+        new ArrayList<>(dedupEvidence.values()),
+        List.of(),
+        bottomSections,
+        guide.toString().trim());
+  }
+
+  private String profileDisplayName(ModeProfile profile) {
+    return profile == null || profile.displayName() == null || profile.displayName().isBlank()
+        ? "极速概览"
+        : profile.displayName();
+  }
+
+  private String formatTimestamp(long ms) {
+    long totalSeconds = Math.max(0L, ms / 1000L);
+    return String.format(Locale.ROOT, "%02d:%02d", totalSeconds / 60, totalSeconds % 60);
   }
 
   private AgentState.AgentPlan resolvePlan(
