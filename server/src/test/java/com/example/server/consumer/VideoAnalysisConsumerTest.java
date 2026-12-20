@@ -276,4 +276,69 @@ class VideoAnalysisConsumerTest {
     verifyNoInteractions(ai, mq);
     verify(lock).unlock();
   }
+
+  @Test
+  void distinctMediaReusesCompletedResultForSameContentAndGoal() throws Exception {
+    String hash = "d".repeat(32);
+    String digest = AnalysisTaskKeys.goalDigest("goal", AnalysisMode.LEARNING);
+    RLock contentLock = mock(RLock.class);
+    when(redisson.getLock(AnalysisTaskKeys.lock(hash, digest))).thenReturn(contentLock);
+    when(contentLock.isHeldByCurrentThread()).thenReturn(true);
+    when(contentLock.tryLock(30000, java.util.concurrent.TimeUnit.MILLISECONDS)).thenReturn(true);
+    when(media.exists(7L)).thenReturn(true);
+    AgentState reusable =
+        new AgentState(
+            "goal",
+            null,
+            new AnalysisResult("shared", List.of("done"), List.of(), List.of(), List.of()),
+            null,
+            1);
+    when(values.get(AnalysisTaskKeys.completed(hash, digest))).thenReturn("6");
+    when(checkpoints.loadResult(6L, "goal", AnalysisMode.LEARNING)).thenReturn(reusable);
+    when(ai.reuseResult(7L, 6L, reusable, AnalysisMode.LEARNING)).thenReturn(true);
+
+    consumer.onMessage(
+        new AnalysisTaskMsg(
+            7L, AnalysisTaskMsg.START_ANALYSIS, hash, "goal", AnalysisMode.LEARNING.name()));
+
+    verify(ai, never()).asyncAnalyze(anyLong(), anyString(), any());
+    verify(ai).reuseResult(7L, 6L, reusable, AnalysisMode.LEARNING);
+    verify(events)
+        .publishAnalysis(
+            eq(7L),
+            eq("goal"),
+            eq(AnalysisMode.LEARNING),
+            argThat(status -> status.state() == TaskStatus.State.COMPLETED),
+            eq(TaskStage.COMPLETED_REUSED));
+    verify(contentLock).unlock();
+    verify(lock).unlock();
+  }
+
+  @Test
+  void personalRevisionDoesNotOverwriteSharedContentCompletedKey() {
+    String hash = "e".repeat(32);
+    String digest = AnalysisTaskKeys.goalDigest("goal", AnalysisMode.LEARNING);
+    String sharedKey = AnalysisTaskKeys.completed(hash, digest);
+    when(media.exists(7L)).thenReturn(true);
+    when(checkpoints.beginStagedRevision(7L, "goal", AnalysisMode.LEARNING)).thenReturn(true);
+    when(values.get(sharedKey)).thenReturn("6");
+    AgentState revised =
+        new AgentState(
+            "goal",
+            null,
+            new AnalysisResult("revised", List.of("done"), List.of(), List.of(), List.of()),
+            null,
+            1);
+    when(checkpoints.loadResult(7L, "goal", AnalysisMode.LEARNING)).thenReturn(revised);
+
+    consumer.onMessage(
+        new AnalysisTaskMsg(
+            7L, AnalysisTaskMsg.REVISE_ANALYSIS, hash, "goal", AnalysisMode.LEARNING.name()));
+
+    verify(ai).asyncAnalyze(7L, "goal", AnalysisMode.LEARNING);
+    verify(checkpoints).completeStagedRevision(7L, "goal", AnalysisMode.LEARNING);
+    verify(redis, never()).delete(sharedKey);
+    verify(values, never()).set(eq(sharedKey), anyString(), any());
+    verify(lock).unlock();
+  }
 }

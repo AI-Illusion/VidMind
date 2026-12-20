@@ -154,7 +154,8 @@ public class VideoAnalysisConsumer
     String taskScope = AnalysisTaskKeys.mediaScope(mediaId);
     String lockKey = AnalysisTaskKeys.lock(taskScope, goalDigest);
     String activeKey = AnalysisTaskKeys.active(taskScope, goalDigest);
-    String completedKey = AnalysisTaskKeys.completed(taskScope, goalDigest);
+    // 成稿级复用键按内容哈希(MD5)维度隔离,使跨用户上传同一视频并请求同一目标与模式时可直接复用成稿。
+    String completedKey = AnalysisTaskKeys.completed(contentHash, goalDigest);
     String attemptsKey = AnalysisTaskKeys.attempts(taskScope, goalDigest);
     RLock lock = redissonClient.getLock(lockKey);
     RLock contentLock =
@@ -213,7 +214,10 @@ public class VideoAnalysisConsumer
           }
           throw new IllegalStateException("修订任务状态不存在，等待消息队列重试");
         }
-        redisTemplate.delete(completedKey);
+        // 个人修订仅在共享成稿键恰好指向本 mediaId 时才清除,避免误清或污染其他用户的标准共享成稿。
+        if (String.valueOf(mediaId).equals(redisTemplate.opsForValue().get(completedKey))) {
+          redisTemplate.delete(completedKey);
+        }
       } else {
         String completedMediaId = redisTemplate.opsForValue().get(completedKey);
         if (completedMediaId != null) {
@@ -251,9 +255,11 @@ public class VideoAnalysisConsumer
       AgentState completed = checkpointService.loadResult(mediaId, msg.getUserGoal(), mode);
       if (completed == null || completed.result() == null)
         throw new IllegalStateException("分析结束但结果未持久化");
-      if (msg.isRevision())
+      if (msg.isRevision()) {
         checkpointService.completeStagedRevision(mediaId, msg.getUserGoal(), mode);
-      redisTemplate.opsForValue().set(completedKey, String.valueOf(mediaId), Duration.ofDays(7));
+      } else {
+        redisTemplate.opsForValue().set(completedKey, String.valueOf(mediaId), Duration.ofDays(7));
+      }
       {
         taskEventService.publishAnalysis(
             mediaId,
