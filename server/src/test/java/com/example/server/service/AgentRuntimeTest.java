@@ -149,4 +149,62 @@ class AgentRuntimeTest {
             new VideoRetrievalIntent("java", List.of("java"), List.of("JVM")));
     assertTrue(ranks.get(right) > ranks.get(noise));
   }
+
+  @Test
+  void adaptiveActionBudgetScalesWithDurationDensityAndTaskType() {
+    var adaptiveLoop =
+        new AgentLoopService(
+            model,
+            retrieval,
+            store,
+            new AgentTelemetry(null, json),
+            frames,
+            events,
+            60,
+            30000,
+            50000,
+            0);
+    var shortVideo =
+        new VideoContext(
+            "private://short",
+            "总结",
+            List.of(new VideoContext.VideoSegment(0, 180_000, "短片", null, null)));
+    var mediumVideo =
+        new VideoContext(
+            "private://medium",
+            "精讲",
+            List.of(new VideoContext.VideoSegment(0, 1_140_000, "19分钟视频", null, null)));
+    var longVideo =
+        new VideoContext(
+            "private://long",
+            "长课",
+            List.of(new VideoContext.VideoSegment(0, 5_400_000, "90分钟课程", null, null)));
+
+    assertEquals(19, adaptiveLoop.actionBudget(shortVideo, 1, AnalysisMode.LEARNING, true, false));
+    assertEquals(15, adaptiveLoop.actionBudget(shortVideo, 1, AnalysisMode.GENERAL, true, false));
+    assertEquals(34, adaptiveLoop.actionBudget(mediumVideo, 6, AnalysisMode.LEARNING, true, false));
+    assertEquals(60, adaptiveLoop.actionBudget(longVideo, 20, AnalysisMode.LEARNING, true, false));
+    assertEquals(12, adaptiveLoop.actionBudget(longVideo, 20, AnalysisMode.LEARNING, false, false));
+    assertEquals(16, adaptiveLoop.actionBudget(longVideo, 20, AnalysisMode.LEARNING, true, true));
+  }
+
+  @Test
+  void retryAfterBudgetExhaustionGetsFreshRunBudgetAndPublishesExistingSections() {
+    var exhausted =
+        new AgentNotebook(
+            List.of(new AgentNotebook.Block("intro", "引言", "已写正文", List.of(0L))),
+            List.of(),
+            List.of("writeSection 已保存 intro"),
+            24,
+            null);
+    when(store.notebook(anyLong(), anyString(), any())).thenReturn(exhausted);
+    when(model.decide(anyString(), contains("intro"), anyList()))
+        .thenReturn(action("finish", "title", "恢复发布", "uncertainty", ""));
+
+    var state = loop.run(1L, context, null);
+
+    assertEquals("恢复发布", state.result().title());
+    assertEquals(25, state.round());
+    verify(store).publish(eq(1L), eq(state), eq(AnalysisMode.GENERAL), any());
+  }
 }

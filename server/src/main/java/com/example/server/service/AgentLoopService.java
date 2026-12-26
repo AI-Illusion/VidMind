@@ -74,7 +74,7 @@ public class AgentLoopService {
       AgentTelemetry telemetry,
       FrameInspector frames,
       TaskEventService events,
-      @Value("${agent.budget.max-actions:24}") int actions,
+      @Value("${agent.budget.max-actions:60}") int actions,
       @Value("${agent.budget.max-duration-ms:120000}") long duration,
       @Value("${agent.budget.max-estimated-tokens:50000}") long tokens,
       @Value("${agent.budget.max-estimated-cost:0}") double cost) {
@@ -128,9 +128,12 @@ public class AgentLoopService {
         context.segments().size() <= 6
             ? timeline(context, 0, context.segments().size(), 4200)
             : clip(directory.toString(), 3000);
+    int budget = actionBudget(context, directory.size(), mode, persist, book.target() != null);
+    telemetry.valueCurrent("actionBudget", budget);
+    int runSteps = 0;
     String previous = "";
     int repeated = 0;
-    while (book.steps() < maxActions) {
+    while (runSteps < budget) {
       checkBudget(started, "决策");
       String scope = book.target() == null ? "全部" : "只能修订 " + book.target();
       long available = maxEstimatedTokens - telemetry.currentUsage().estimatedTokens();
@@ -156,7 +159,7 @@ public class AgentLoopService {
               + "\n最近工具反馈 "
               + history.substring(Math.max(0, history.length() - window))
               + "\n剩余行动次数（含提交） "
-              + (maxActions - book.steps());
+              + (budget - runSteps);
       var action = model.decide(instruction, observation, TOOLS);
       checkBudget(started, "模型");
       String name = action.name();
@@ -285,9 +288,21 @@ public class AgentLoopService {
       }
       checkBudget(started, name);
       book = book.observe(name + " " + clip(result, 3500), name.equals("saveFinding"));
+      runSteps++;
       if (id != null) checkpoints.saveNotebook(id, goal, mode, book);
     }
     throw new BudgetExceededException("行动预算已耗尽，文稿尚未发布");
+  }
+
+  int actionBudget(
+      VideoContext context, int directorySize, AnalysisMode mode, boolean persist, boolean scoped) {
+    if (!persist) return Math.min(maxActions, 12);
+    if (scoped) return Math.min(maxActions, 16);
+    long endMs = context.segments().getLast().endMs();
+    double minutes = Math.max(0L, endMs) / 60_000.0;
+    int base = mode == AnalysisMode.LEARNING ? 16 : 12;
+    int adaptive = base + (int) Math.ceil(minutes * 0.6) + Math.max(0, directorySize);
+    return Math.clamp((long) adaptive, 1, maxActions);
   }
 
   private String parallel(Long id, VideoContext context, String q1, String q2) {
