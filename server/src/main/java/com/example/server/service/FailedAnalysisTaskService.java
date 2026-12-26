@@ -168,6 +168,7 @@ public class FailedAnalysisTaskService {
     if (message.getRunId() != null && !runs.removeFailed(message.getRunId(), onlyUnclaimed))
       return false;
     record(message, attempts, failure);
+    AnalysisRuns.clearClaim();
     stage.run();
     return true;
   }

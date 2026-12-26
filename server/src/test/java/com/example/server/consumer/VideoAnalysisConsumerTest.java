@@ -40,6 +40,8 @@ class VideoAnalysisConsumerTest {
 
   @BeforeEach
   void setUp() {
+    when(media.ownerId(7L)).thenReturn(11L);
+    when(checkpoints.version()).thenReturn("v3");
     when(redisson.getLock(anyString())).thenReturn(lock);
     when(lock.tryLock()).thenReturn(true);
     when(lock.isHeldByCurrentThread()).thenReturn(true);
@@ -109,7 +111,7 @@ class VideoAnalysisConsumerTest {
             null,
             1);
     when(contentLock.tryLock(30000, java.util.concurrent.TimeUnit.MILLISECONDS)).thenReturn(true);
-    when(values.get(AnalysisTaskKeys.completed(hash, digest))).thenReturn("6");
+    when(values.get(AnalysisTaskKeys.completed("11:v3:" + hash, digest))).thenReturn("6");
     when(checkpoints.loadResult(7L, "goal", AnalysisMode.GENERAL)).thenReturn(result);
     consumer.onMessage(new AnalysisTaskMsg(7L, AnalysisTaskMsg.START_ANALYSIS, hash, "goal"));
     var ordered = inOrder(contentLock, ai);
@@ -293,7 +295,7 @@ class VideoAnalysisConsumerTest {
             new AnalysisResult("shared", List.of("done"), List.of(), List.of(), List.of()),
             null,
             1);
-    when(values.get(AnalysisTaskKeys.completed(hash, digest))).thenReturn("6");
+    when(values.get(AnalysisTaskKeys.completed("11:v3:" + hash, digest))).thenReturn("6");
     when(checkpoints.loadResult(6L, "goal", AnalysisMode.LEARNING)).thenReturn(reusable);
     when(ai.reuseResult(7L, 6L, reusable, AnalysisMode.LEARNING)).thenReturn(true);
 
@@ -318,7 +320,7 @@ class VideoAnalysisConsumerTest {
   void personalRevisionDoesNotOverwriteSharedContentCompletedKey() {
     String hash = "e".repeat(32);
     String digest = AnalysisTaskKeys.goalDigest("goal", AnalysisMode.LEARNING);
-    String sharedKey = AnalysisTaskKeys.completed(hash, digest);
+    String sharedKey = AnalysisTaskKeys.completed("11:v3:" + hash, digest);
     when(media.exists(7L)).thenReturn(true);
     when(checkpoints.beginStagedRevision(7L, "goal", AnalysisMode.LEARNING)).thenReturn(true);
     when(values.get(sharedKey)).thenReturn("6");

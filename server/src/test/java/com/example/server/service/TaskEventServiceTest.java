@@ -102,4 +102,24 @@ class TaskEventServiceTest {
           TaskStage.CONSUMING);
     }
   }
+
+  @Test
+  void replayFiltersOtherRunsAndOrdersBySequence() throws Exception {
+    var redis =
+        org.mockito.Mockito.mock(StringRedisTemplate.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+    var json = new ObjectMapper();
+    var events = new TaskEventService(redis, json);
+    var event =
+        TaskEvent.of(TaskStatus.of(TaskStatus.State.PROCESSING, "tool"), TaskStage.AGENT_LOOP);
+    org.mockito.Mockito.when(redis.opsForList().range("task-event:recent:k", 0, 63))
+        .thenReturn(
+            java.util.List.of(
+                json.writeValueAsString(event.versioned("this", 5)),
+                    json.writeValueAsString(event.versioned("old", 4)),
+                json.writeValueAsString(event.versioned("this", 3)),
+                    json.writeValueAsString(event.versioned("this", 1))));
+    assertEquals(
+        java.util.List.of(3L, 5L),
+        events.replay("k", "this", 1, 6).stream().map(TaskEvent::sequence).toList());
+  }
 }

@@ -135,7 +135,11 @@ public class VideoAnalysisConsumer
     try (var scope =
         new com.example.server.config.TraceScope(
             msg == null ? null : msg.getTraceparent(), "analysis.consume")) {
-      consume(msg);
+      try {
+        consume(msg);
+      } finally {
+        com.example.server.service.AnalysisRuns.clearClaim();
+      }
     }
   }
 
@@ -154,8 +158,6 @@ public class VideoAnalysisConsumer
     String taskScope = AnalysisTaskKeys.mediaScope(mediaId);
     String lockKey = AnalysisTaskKeys.lock(taskScope, goalDigest);
     String activeKey = AnalysisTaskKeys.active(taskScope, goalDigest);
-    // 成稿级复用键按内容哈希(MD5)维度隔离,使跨用户上传同一视频并请求同一目标与模式时可直接复用成稿。
-    String completedKey = AnalysisTaskKeys.completed(contentHash, goalDigest);
     String attemptsKey = AnalysisTaskKeys.attempts(taskScope, goalDigest);
     RLock lock = redissonClient.getLock(lockKey);
     RLock contentLock =
@@ -175,13 +177,18 @@ public class VideoAnalysisConsumer
       if (msg.getRunId() != null) {
         attempt = runs.begin(activeKey, msg.getRunId());
         if (attempt == 0) return;
+        runs.bind(msg.getRunId(), (int) attempt);
       } else {
         if (runs.active(activeKey)) return;
         Long count = redisTemplate.opsForValue().increment(attemptsKey);
         attempt = count == null ? 1 : count;
         redisTemplate.expire(attemptsKey, ACTIVE_TTL);
       }
-      if (!mediaService.exists(mediaId)) return;
+      Long owner = mediaService.ownerId(mediaId);
+      if (owner == null) return;
+      String completedKey =
+          AnalysisTaskKeys.completed(
+              owner + ":" + checkpointService.version() + ":" + contentHash, goalDigest);
       if (attempt > MAX_DELIVERY_ATTEMPTS) throw new IllegalStateException("执行次数已达上限");
       if (contentLock != null) {
         long beforeWait = remainingTaskMillis(msg);
@@ -233,7 +240,7 @@ public class VideoAnalysisConsumer
                 mediaId,
                 msg.getUserGoal(),
                 mode,
-                completedStatus(sourceMediaId, reusable),
+                completedStatus(mediaId, reusable),
                 TaskStage.COMPLETED_REUSED);
             log.info("video_analysis_reused mediaId={} sourceMediaId={}", mediaId, sourceMediaId);
             return;

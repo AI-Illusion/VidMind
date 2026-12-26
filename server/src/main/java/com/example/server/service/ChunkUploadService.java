@@ -81,23 +81,26 @@ public class ChunkUploadService {
       metadata.put("size", size.toString());
       metadata.put("fingerprint", fingerprint);
     }
-    ledger.begin(uploadId, userId, totalChunks);
+    ledger.begin(uploadId, userId, totalChunks, normalizedFilename, size, fingerprint);
     metadata.put("filename", normalizedFilename);
     metadata.put("totalChunks", String.valueOf(totalChunks));
     metadata.put("userId", String.valueOf(userId));
-    redisTemplate.opsForHash().putAll(uploadKey(uploadId), metadata);
-    redisTemplate.expire(uploadKey(uploadId), 1, TimeUnit.DAYS);
+    cacheMetadata(uploadId, metadata);
     return uploadId;
   }
 
   public Set<Integer> uploadedChunks(String uploadId, Long userId) {
     requireUpload(uploadId, userId);
-    Set<String> members = redisTemplate.opsForSet().members(partsKey(uploadId));
-    Set<Integer> result = new TreeSet<>();
-    if (members != null) {
-      for (String member : members) result.add(Integer.parseInt(member));
+    return new TreeSet<>(ledger.parts(uploadId).keySet());
+  }
+
+  private void cacheMetadata(String id, Map<?, ?> metadata) {
+    try {
+      redisTemplate.opsForHash().putAll(uploadKey(id), metadata);
+      redisTemplate.expire(uploadKey(id), 1, TimeUnit.DAYS);
+    } catch (RuntimeException e) {
+      log.warn("upload_metadata_cache_failed id={}", id, e);
     }
-    return result;
   }
 
   public void uploadChunk(
@@ -134,12 +137,7 @@ public class ChunkUploadService {
       }
       String digest =
           HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(chunk.getBytes()));
-      String field = "sha:" + chunkIndex;
-      if (Boolean.FALSE.equals(
-              redisTemplate.opsForHash().putIfAbsent(uploadKey(uploadId), field, digest))
-          && !digest.equals(redisTemplate.opsForHash().get(uploadKey(uploadId), field)))
-        throw new BusinessException(ErrorCode.CONFLICT, "分片内容冲突，请重建上传");
-      redisTemplate.expire(uploadKey(uploadId), 1, TimeUnit.DAYS);
+      if (ledger.alreadyStored(uploadId, chunkIndex, digest)) return;
       try (InputStream inputStream = chunk.getInputStream()) {
         minioUtils.uploadObject(
             chunkObjectName(uploadId, chunkIndex),
@@ -147,9 +145,7 @@ public class ChunkUploadService {
             chunk.getSize(),
             "application/octet-stream");
       }
-      redisTemplate.opsForSet().add(partsKey(uploadId), String.valueOf(chunkIndex));
-      redisTemplate.expire(uploadKey(uploadId), 1, TimeUnit.DAYS);
-      redisTemplate.expire(partsKey(uploadId), 1, TimeUnit.DAYS);
+      ledger.markReady(uploadId, chunkIndex);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw e;
@@ -162,7 +158,7 @@ public class ChunkUploadService {
     validateUploadId(uploadId);
     RLock mergeLock = redissonClient.getReadWriteLock("lock:upload:state:" + uploadId).writeLock();
     // 这两种情况是客户端可重试的“状态冲突”，不是服务端故障：用 BusinessException 标成 409，
-    // 避免和本类中真正的内部错误（如 md5Digest 的 IllegalStateException）混在一起被兜底成 500。
+    // 避免和本类中真正的内部错误（如 sha256Digest 的 IllegalStateException）混在一起被兜底成 500。
     if (!mergeLock.tryLock()) {
       throw new BusinessException(ErrorCode.CONFLICT, "该上传任务正在合并中，请稍后重试");
     }
@@ -174,14 +170,15 @@ public class ChunkUploadService {
       Map<Object, Object> metadata = requireUpload(uploadId, userId);
       String filename = String.valueOf(metadata.get("filename"));
       int totalChunks = Integer.parseInt(String.valueOf(metadata.get("totalChunks")));
-      Set<Integer> uploadedChunks = uploadedChunks(uploadId, userId);
+      var parts = ledger.parts(uploadId);
+      Set<Integer> uploadedChunks = parts.keySet();
       if (uploadedChunks.size() != totalChunks) {
         throw new BusinessException(
             ErrorCode.CONFLICT, "分片尚未全部上传完成（已传 " + uploadedChunks.size() + "/" + totalChunks + "）");
       }
 
       Path mergedFile = Files.createTempFile("vidmind-merged-", fileSuffix(filename));
-      MessageDigest digest = md5Digest();
+      MessageDigest digest = sha256Digest();
       MessageDigest manifest = MessageDigest.getInstance("SHA-256");
       try {
         try (OutputStream fileOutput = Files.newOutputStream(mergedFile);
@@ -191,7 +188,10 @@ public class ChunkUploadService {
             var part = MessageDigest.getInstance("SHA-256");
             minioUtils.copyObjectTo(
                 chunkObjectName(uploadId, i), new DigestOutputStream(output, part));
-            manifest.update(part.digest());
+            byte[] bytes = part.digest();
+            if (!HexFormat.of().formatHex(bytes).equals(parts.get(i)))
+              throw new BusinessException(ErrorCode.CONFLICT, "分片校验失败，请重建上传");
+            manifest.update(bytes);
           }
         }
 
@@ -217,7 +217,6 @@ public class ChunkUploadService {
               .opsForValue()
               .set(completedKey(uploadId), String.valueOf(mediaFile.getId()), 25, TimeUnit.HOURS);
           redisTemplate.expire(uploadKey(uploadId), 1, TimeUnit.DAYS);
-          redisTemplate.expire(partsKey(uploadId), 1, TimeUnit.DAYS);
         } catch (RuntimeException error) {
           log.warn("upload_receipt_cache_unavailable id={}", uploadId, error);
         }
@@ -255,7 +254,7 @@ public class ChunkUploadService {
     if (!lock.tryLock()) throw new BusinessException(ErrorCode.CONFLICT, "上传正在进行");
     try {
       requireUpload(uploadId, user);
-      redisTemplate.delete(java.util.List.of(uploadKey(uploadId), partsKey(uploadId)));
+      redisTemplate.delete(uploadKey(uploadId));
       ledger.abandon(uploadId, user);
     } finally {
       lock.unlock();
@@ -273,6 +272,10 @@ public class ChunkUploadService {
     validateUploadId(uploadId);
     Map<Object, Object> metadata = redisTemplate.opsForHash().entries(uploadKey(uploadId));
     if (metadata.isEmpty()) {
+      metadata = ledger.metadata(uploadId);
+      if (!metadata.isEmpty()) cacheMetadata(uploadId, metadata);
+    }
+    if (metadata.isEmpty()) {
       throw new BusinessException(ErrorCode.UPLOAD_EXPIRED, "上传已过期");
     }
     if (!Objects.equals(String.valueOf(userId), String.valueOf(metadata.get("userId")))) {
@@ -289,20 +292,16 @@ public class ChunkUploadService {
     }
   }
 
-  private MessageDigest md5Digest() {
+  private MessageDigest sha256Digest() {
     try {
-      return MessageDigest.getInstance("MD5");
+      return MessageDigest.getInstance("SHA-256");
     } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException("MD5 is not available", e);
+      throw new IllegalStateException("SHA-256 is not available", e);
     }
   }
 
   private String uploadKey(String uploadId) {
     return UPLOAD_KEY_PREFIX + uploadId;
-  }
-
-  private String partsKey(String uploadId) {
-    return uploadKey(uploadId) + ":parts";
   }
 
   private String completedKey(String uploadId) {

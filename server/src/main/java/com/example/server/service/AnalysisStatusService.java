@@ -87,10 +87,7 @@ public class AnalysisStatusService {
     return switch (stage) {
       case VIDEO_CONTEXT, CONTEXT_COMPLETED -> "正在解析视频语音和关键画面";
       case CHUNKS_COMPLETED -> "正在检索与目标相关的视频证据";
-      case PLAN_COMPLETED -> "Planner 已完成任务拆解";
-      case EXECUTOR_STARTED, EXECUTOR_COMPLETED -> "Executor 正在生成结构化产物";
-      case CRITIC_STARTED -> "Critic 正在核验结论和证据";
-      case CRITIC_RETRY_REQUIRED, EVIDENCE_REFRESHED -> "正在根据 Critic 反馈补充证据";
+      case PLAN_COMPLETED, AGENT_LOOP -> "正在调查证据并整理章节";
       case RETRYING -> "任务执行异常，正在自动重试";
       default -> "正在分析视频";
     };
@@ -102,6 +99,10 @@ public class AnalysisStatusService {
         ? TaskStatus.of(TaskStatus.State.FAILED, message)
         : new TaskStatus(
             TaskStatus.State.FAILED, completed(id, previous).result(), message + "，已保留上次报告");
+  }
+
+  public String render(Long mediaId, String markdown) {
+    return frameRenderer.resolveFrames(mediaId, markdown);
   }
 
   private TaskStatus completed(Long mediaId, AgentState state) {

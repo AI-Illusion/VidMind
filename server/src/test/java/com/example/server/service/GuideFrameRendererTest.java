@@ -48,12 +48,7 @@ class GuideFrameRendererTest {
             List.of(new AnalysisResult.Section("quiz", "自测题", List.of("Q 来自哪一层？答：解码器"))),
             "### 核心架构\n\n[[frame:03:18|Cross-Attention 架构图]]\n\n公式：$$\\text{Attention}(Q,K,V)$$\n");
     AgentState state =
-        new AgentState(
-            "学习",
-            new AgentState.AgentPlan("学习", List.of("拆解原理")),
-            result,
-            new AgentState.CriticResult(true, List.of(), List.of(), List.of(), List.of()),
-            1);
+        new AgentState("学习", new AgentState.AgentPlan("学习", List.of("拆解原理")), result, "", 1);
 
     GuideFrameRenderer renderer = new GuideFrameRenderer(checkpoints, minio);
     var status = renderer.renderCompleted(9L, state);
@@ -64,7 +59,7 @@ class GuideFrameRendererTest {
             .contains(
                 "[![Cross-Attention 架构图 · 03:20](http://localhost:19000/media/evidence-frames/f2.jpg?sig=abc \"video-frame:200\")](#video-t=200)"));
     assertTrue(status.result().contains("<details>"));
-    assertTrue(status.result().contains("Claim 级时间戳证据核验清单"));
+    assertTrue(status.result().contains("视频时间线与原始证据"));
     assertTrue(status.result().contains("## 自测题"));
   }
 
@@ -109,7 +104,7 @@ class GuideFrameRendererTest {
     String guideMarkdown = movieRecap.toMarkdown();
     assertTrue(guideMarkdown.contains("### [00:00] 剧情主线"));
     assertTrue(guideMarkdown.contains("### 关键时间线"));
-    assertTrue(guideMarkdown.contains("时间线与 Claim 级时间戳证据核验清单"));
+    assertTrue(guideMarkdown.contains("视频时间线与原始证据"));
     assertFalse(guideMarkdown.contains("## 自测题"));
     assertFalse(guideMarkdown.contains("## 高频易错点"));
 

@@ -20,13 +20,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/**
- * 对外只暴露 Agent 领域里的计划、上下文、Critic 和结果 Checkpoint。
- *
- * <p>目标级 Checkpoint 的键 = (mediaId, goalDigest(goal, mode))。每个目标级方法都提供 “带 {@link AnalysisMode}” 与
- * “不带(默认 GENERAL)” 两个重载:前者让不同模式的同一目标互不 覆盖,后者保证历史调用/遗漏调用安全降级为 GENERAL 且键逐字节不变。上下文、分块、反馈按
- * mediaId(内容级)存储,与模式无关,不受影响。
- */
+/** 按媒体、目标、模式和 Agent 版本隔离文稿及调查进度，预处理结果独立复用。 */
 @Service
 public class AgentCheckpointService {
 
@@ -37,11 +31,14 @@ public class AgentCheckpointService {
   private final StringRedisTemplate redisTemplate;
   private final ObjectMapper objectMapper;
   private final AgentCheckpointRepository checkpointRepository;
+  private final org.springframework.jdbc.core.JdbcTemplate db;
 
   public AgentCheckpointService(
       StringRedisTemplate redisTemplate,
       ObjectMapper objectMapper,
-      AgentCheckpointRepository checkpointRepository) {
+      AgentCheckpointRepository checkpointRepository,
+      org.springframework.jdbc.core.JdbcTemplate db) {
+    this.db = db;
     this.redisTemplate = redisTemplate;
     this.objectMapper = objectMapper;
     this.checkpointRepository = checkpointRepository;
@@ -78,19 +75,6 @@ public class AgentCheckpointService {
         AgentState.AgentPlan.class);
   }
 
-  public AgentState loadCriticState(Long mediaId, String goal) {
-    return loadCriticState(mediaId, goal, AnalysisMode.GENERAL);
-  }
-
-  public AgentState loadCriticState(Long mediaId, String goal, AnalysisMode mode) {
-    return checkpointRepository.read(
-        mediaId,
-        goalCheckpoint(goal, mode, "criticState"),
-        goalKey(mediaId, goal, mode),
-        "criticState",
-        AgentState.class);
-  }
-
   public TaskStage loadStage(Long mediaId, String goal) {
     return loadStage(mediaId, goal, AnalysisMode.GENERAL);
   }
@@ -110,14 +94,28 @@ public class AgentCheckpointService {
     rememberGoalKey(mediaId, key);
   }
 
-  private String chunkField = "chunks:v2";
+  private String version = "agent3";
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureAgent(
+      @org.springframework.beans.factory.annotation.Value("${ai.deepseek.model:deepseek-flash}")
+          String model,
+      @org.springframework.beans.factory.annotation.Value("${agent.revision:1}") String revision) {
+    version = "agent3-" + AnalysisTaskKeys.goalDigest(model + "|" + revision).substring(0, 16);
+  }
+
+  public String version() {
+    return version;
+  }
+
+  private String chunkField = "chunks:v3";
 
   @org.springframework.beans.factory.annotation.Autowired
   void configureChunkSchema(
       @org.springframework.beans.factory.annotation.Value("${ai.embedding.model}") String model,
       @org.springframework.beans.factory.annotation.Value("${ai.embedding.revision:1}")
           String revision) {
-    chunkField = "chunks:v2:" + AnalysisTaskKeys.goalDigest(model + "|" + revision);
+    chunkField = "chunks:v3:" + AnalysisTaskKeys.goalDigest(model + "|" + revision);
   }
 
   public List<VideoChunk> loadChunks(Long mediaId) {
@@ -166,13 +164,67 @@ public class AgentCheckpointService {
     }
   }
 
+  @Transactional
   public void saveResult(Long mediaId, AgentState state) {
     saveResult(mediaId, state, AnalysisMode.GENERAL);
   }
 
+  public record Version(long id, String title, java.time.LocalDateTime createdAt) {}
+
+  public List<Version> versions(Long media, String goal, AnalysisMode mode) {
+    return db.query(
+        "select id,title,created_at from document_versions where media_id=? and goal_hash=? order by id desc limit 30",
+        (rs, i) ->
+            new Version(rs.getLong(1), rs.getString(2), rs.getTimestamp(3).toLocalDateTime()),
+        media,
+        AnalysisTaskKeys.goalDigest(goal, mode));
+  }
+
+  public record HistoryEntry(
+      long id, String title, java.time.LocalDateTime createdAt, boolean archived) {}
+
+  public List<HistoryEntry> history(Long media) {
+    return db.query(
+        "select id,title,created_at,schema_version from document_versions where media_id=? order by created_at desc,id desc limit 30",
+        (rs, i) ->
+            new HistoryEntry(
+                rs.getLong(1),
+                rs.getString(2),
+                rs.getTimestamp(3).toLocalDateTime(),
+                "archive-v6".equals(rs.getString(4))),
+        media);
+  }
+
+  public String document(Long media, long id) {
+    var rows =
+        db.queryForList(
+            "select markdown from document_versions where media_id=? and id=?",
+            String.class,
+            media,
+            id);
+    if (rows.isEmpty()) throw new java.util.NoSuchElementException("文稿版本不存在");
+    return rows.getFirst();
+  }
+
+  @Transactional
   public void saveResult(Long mediaId, AgentState state, AnalysisMode mode) {
+    AnalysisRuns.guard();
+    if (db.queryForList("select id from media_files where id=? for update", Long.class, mediaId)
+        .isEmpty()) throw new java.util.NoSuchElementException("媒体已删除");
+    var run = AnalysisRuns.claimedRun();
+    db.update(
+        "insert into document_versions(media_id,goal_hash,schema_version,run_id,title,markdown) select id,?,?,?,?,? from media_files where id=? on duplicate key update run_id=run_id",
+        AnalysisTaskKeys.goalDigest(state.goal(), mode),
+        version,
+        run == null ? java.util.UUID.randomUUID().toString() : run,
+        state.result().title(),
+        state.result().toMarkdown(),
+        mediaId);
+    if (run != null)
+      db.update(
+          "update media_files set ai_summary=? where id=?", state.result().toMarkdown(), mediaId);
     TaskStage stage =
-        state.critique() != null && state.critique().passed()
+        state.uncertainty().isBlank()
             ? TaskStage.ANALYSIS_COMPLETED
             : TaskStage.ANALYSIS_COMPLETED_WITH_WARNINGS;
     String key = goalKey(mediaId, state.goal(), mode);
@@ -185,6 +237,14 @@ public class AgentCheckpointService {
         stage,
         state);
     rememberGoalKey(mediaId, key);
+  }
+
+  @Transactional
+  public void publish(Long mediaId, AgentState state, AnalysisMode mode, AgentNotebook book) {
+    AnalysisRuns.guard();
+    if (book != null) saveNotebook(mediaId, state.goal(), mode, book);
+    if (state.plan() != null) savePlan(mediaId, state.goal(), mode, state.plan());
+    saveResult(mediaId, state, mode);
   }
 
   public void savePlan(Long mediaId, String goal, AgentState.AgentPlan plan) {
@@ -204,42 +264,25 @@ public class AgentCheckpointService {
     rememberGoalKey(mediaId, key);
   }
 
-  public void saveCriticState(Long mediaId, AgentState state) {
-    saveCriticState(mediaId, state, AnalysisMode.GENERAL);
+  public AgentNotebook notebook(Long id, String goal, AnalysisMode mode) {
+    return checkpointRepository.read(
+        id,
+        goalCheckpoint(goal, mode, "notebook"),
+        goalKey(id, goal, mode),
+        "notebook",
+        AgentNotebook.class);
   }
 
-  public void saveCriticState(Long mediaId, AgentState state, AnalysisMode mode) {
-    TaskStage stage =
-        state.critique() != null && state.critique().passed()
-            ? TaskStage.CRITIC_PASSED
-            : TaskStage.CRITIC_RETRY_REQUIRED;
-    String key = goalKey(mediaId, state.goal(), mode);
-    checkpointRepository.write(
-        mediaId,
-        goalCheckpoint(state.goal(), mode, "criticState"),
-        goalCheckpoint(state.goal(), mode, "stage"),
+  public void saveNotebook(Long id, String goal, AnalysisMode mode, AgentNotebook notebook) {
+    String key = goalKey(id, goal, mode);
+    checkpointRepository.writeStandalone(
+        id,
+        goalCheckpoint(goal, mode, "notebook"),
         key,
-        "criticState",
-        stage,
-        state);
-    rememberGoalKey(mediaId, key);
-  }
-
-  public void saveExecutionState(Long mediaId, AgentState state) {
-    saveExecutionState(mediaId, state, AnalysisMode.GENERAL);
-  }
-
-  public void saveExecutionState(Long mediaId, AgentState state, AnalysisMode mode) {
-    String key = goalKey(mediaId, state.goal(), mode);
-    checkpointRepository.write(
-        mediaId,
-        goalCheckpoint(state.goal(), mode, "criticState"),
-        goalCheckpoint(state.goal(), mode, "stage"),
-        key,
-        "criticState",
-        TaskStage.EXECUTOR_COMPLETED,
-        state);
-    rememberGoalKey(mediaId, key);
+        "notebook",
+        TaskStage.AGENT_LOOP,
+        notebook);
+    rememberGoalKey(id, key);
   }
 
   public void stageRevision(Long mediaId, String goal, AgentState.AgentPlan plan) {
@@ -248,6 +291,16 @@ public class AgentCheckpointService {
 
   public void stageRevision(
       Long mediaId, String goal, AnalysisMode mode, AgentState.AgentPlan plan) {
+    stageRevision(mediaId, goal, mode, plan, null);
+  }
+
+  public void stageRevision(
+      Long mediaId, String goal, AnalysisMode mode, AgentState.AgentPlan plan, String target) {
+    if (target != null) {
+      var current = notebook(mediaId, goal, mode);
+      if (current == null) throw new IllegalArgumentException("该文稿没有可编辑章节");
+      current.section(target);
+    }
     String key = revisionKey(mediaId, goal, mode);
     checkpointRepository.writeStandalone(
         mediaId,
@@ -255,7 +308,7 @@ public class AgentCheckpointService {
         key,
         "revision",
         TaskStage.REVISION_PENDING,
-        new RevisionCheckpoint(plan, false));
+        new RevisionCheckpoint(plan, false, target));
     rememberGoalKey(mediaId, key);
   }
 
@@ -281,6 +334,7 @@ public class AgentCheckpointService {
         checkpointRepository.read(
             mediaId, revisionCheckpoint(goal, mode), key, "revision", RevisionCheckpoint.class);
     if (revision == null) return false;
+    AnalysisRuns.guard();
     if (revision.applied()) return true;
 
     AgentState prior = loadResult(mediaId, goal, mode);
@@ -288,15 +342,28 @@ public class AgentCheckpointService {
       String archive = key + ":previous";
       checkpointRepository.writeStandalone(
           mediaId,
-          "previous:" + AnalysisTaskKeys.goalDigest(goal, mode),
+          "previous:" + version + ":" + AnalysisTaskKeys.goalDigest(goal, mode),
           archive,
           "previous",
           TaskStage.COMPLETED,
           prior);
       rememberGoalKey(mediaId, archive);
     }
+    var current = revision.target() == null ? null : notebook(mediaId, goal, mode);
+    if (revision.target() != null && current == null) throw new IllegalStateException("原稿已失效");
     checkpointRepository.deleteByPrefix(mediaId, goalCheckpoint(goal, mode, ""));
     redisTemplate.delete(goalKey(mediaId, goal, mode));
+    if (current != null)
+      saveNotebook(
+          mediaId,
+          goal,
+          mode,
+          new AgentNotebook(
+              current.blocks(),
+              List.of(),
+              List.of("原章节 " + current.section(revision.target()).body()),
+              0,
+              revision.target()));
     if (revision.plan() != null) savePlan(mediaId, goal, mode, revision.plan());
     checkpointRepository.writeStandalone(
         mediaId,
@@ -304,7 +371,7 @@ public class AgentCheckpointService {
         key,
         "revision",
         TaskStage.REVISION_APPLIED,
-        new RevisionCheckpoint(revision.plan(), true));
+        new RevisionCheckpoint(revision.plan(), true, revision.target()));
     return true;
   }
 
@@ -405,7 +472,11 @@ public class AgentCheckpointService {
   }
 
   private String goalKey(Long mediaId, String goal, AnalysisMode mode) {
-    return checkpointKey(mediaId) + ":goal:" + AnalysisTaskKeys.goalDigest(goal, mode);
+    return checkpointKey(mediaId)
+        + ":goal:"
+        + version
+        + ":"
+        + AnalysisTaskKeys.goalDigest(goal, mode);
   }
 
   private String feedbackKey(Long mediaId) {
@@ -417,7 +488,7 @@ public class AgentCheckpointService {
   }
 
   private String revisionCheckpoint(String goal, AnalysisMode mode) {
-    return "revision:" + AnalysisTaskKeys.goalDigest(goal, mode);
+    return "revision:" + version + ":" + AnalysisTaskKeys.goalDigest(goal, mode);
   }
 
   private String goalIndexKey(Long mediaId) {
@@ -429,15 +500,15 @@ public class AgentCheckpointService {
   }
 
   private String goalCheckpoint(String goal, AnalysisMode mode, String field) {
-    return "goal:" + AnalysisTaskKeys.goalDigest(goal, mode) + ":" + field;
+    return "goal:" + version + ":" + AnalysisTaskKeys.goalDigest(goal, mode) + ":" + field;
   }
 
-  private record RevisionCheckpoint(AgentState.AgentPlan plan, boolean applied) {}
+  private record RevisionCheckpoint(AgentState.AgentPlan plan, boolean applied, String target) {}
 
   public AgentState previous(Long mediaId, String goal, AnalysisMode mode) {
     return checkpointRepository.read(
         mediaId,
-        "previous:" + AnalysisTaskKeys.goalDigest(goal, mode),
+        "previous:" + version + ":" + AnalysisTaskKeys.goalDigest(goal, mode),
         revisionKey(mediaId, goal, mode) + ":previous",
         "previous",
         AgentState.class);

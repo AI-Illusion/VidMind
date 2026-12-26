@@ -5,7 +5,7 @@ import java.util.Locale;
 /**
  * 分析模式:决定 Agent 走哪条分析路径、产出哪种结构化产物。
  *
- * <p>{@link #GENERAL} 是默认与兜底模式,行为等价于引入模式体系之前的原有流程; 其余模式在此基础上叠加各自的 Planner/Executor/Critic 指令与产物段落。
+ * <p>{@link #GENERAL} 是默认与兜底模式,行为等价于引入模式体系之前的原有流程; 其余模式在此基础上叠加各自的 写作与审阅 指令与产物段落。
  * 新增业务模式时只需在这里加一个枚举值,并在 {@code ModeRegistry} 注册一份 Profile, 无需改动核心编排。
  */
 public enum AnalysisMode {

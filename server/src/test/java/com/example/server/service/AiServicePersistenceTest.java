@@ -9,8 +9,6 @@ import com.example.server.dto.*;
 import com.example.server.entity.MediaFile;
 import com.example.server.mapper.MediaFileMapper;
 import com.example.server.service.mode.ModeRegistry;
-import com.example.server.utils.DeepSeekUtils;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -46,9 +44,7 @@ class AiServicePersistenceTest {
             mock(TaskEventService.class),
             redisson,
             redis,
-            mock(ModeRegistry.class),
-            mock(DeepSeekUtils.class),
-            new ObjectMapper());
+            mock(ModeRegistry.class));
     try (var budget = mockStatic(AgentExecutionBudget.class, CALLS_REAL_METHODS)) {
       budget
           .when(AgentExecutionBudget::remainingMillis)
@@ -80,9 +76,7 @@ class AiServicePersistenceTest {
             mock(TaskEventService.class),
             mock(RedissonClient.class),
             mock(StringRedisTemplate.class),
-            mock(ModeRegistry.class),
-            mock(DeepSeekUtils.class),
-            new ObjectMapper());
+            mock(ModeRegistry.class));
     assertThrows(IllegalStateException.class, () -> service.asyncAnalyze(7L, "goal"));
     verifyNoInteractions(checkpoints);
     verify(telemetry).flush("trace");
@@ -107,9 +101,7 @@ class AiServicePersistenceTest {
             mock(TaskEventService.class),
             mock(RedissonClient.class),
             mock(StringRedisTemplate.class),
-            mock(ModeRegistry.class),
-            mock(DeepSeekUtils.class),
-            new ObjectMapper());
+            mock(ModeRegistry.class));
     assertThrows(IllegalStateException.class, () -> service.asyncAnalyze(7L, "goal"));
     verify(telemetry).flush("trace");
     verify(telemetry).clear();
@@ -121,6 +113,12 @@ class AiServicePersistenceTest {
     MediaFile media = new MediaFile();
     media.setId(7L);
     media.setFilePath("source");
+    media.setUserId(1L);
+    media.setContentHash("a".repeat(64));
+    var other = new MediaFile();
+    other.setUserId(2L);
+    other.setContentHash(media.getContentHash());
+    when(mapper.selectById(8L)).thenReturn(other);
     when(mapper.selectById(7L)).thenReturn(media);
     AgentCheckpointService checkpoints = mock(AgentCheckpointService.class);
     VideoContext context =
@@ -143,9 +141,7 @@ class AiServicePersistenceTest {
             mock(TaskEventService.class),
             mock(RedissonClient.class),
             mock(StringRedisTemplate.class),
-            mock(ModeRegistry.class),
-            mock(DeepSeekUtils.class),
-            new ObjectMapper());
+            mock(ModeRegistry.class));
     AgentState result =
         new AgentState(
             "goal",
@@ -158,6 +154,8 @@ class AiServicePersistenceTest {
     verify(checkpoints, never()).saveContext(anyLong(), any(VideoContext.class));
     assertFalse(service.reuseResult(7L, 8L, result, AnalysisMode.GENERAL));
     when(checkpoints.loadContext(8L)).thenReturn(context);
+    assertFalse(service.reuseResult(7L, 8L, result, AnalysisMode.GENERAL));
+    other.setUserId(1L);
     assertTrue(service.reuseResult(7L, 8L, result, AnalysisMode.GENERAL));
     verify(checkpoints, never()).saveContext(anyLong(), any(VideoContext.class));
     when(checkpoints.loadContext(7L)).thenReturn(null);
@@ -213,9 +211,7 @@ class AiServicePersistenceTest {
             mock(TaskEventService.class),
             mock(RedissonClient.class),
             mock(StringRedisTemplate.class),
-            mock(ModeRegistry.class),
-            mock(DeepSeekUtils.class),
-            new ObjectMapper());
+            mock(ModeRegistry.class));
 
     service.asyncAnalyze(7L, "goal", AnalysisMode.GENERAL);
 

@@ -18,7 +18,7 @@ class ReviewRegressionTest {
     var ctx = new VideoContext("test", "goal", List.of(seg));
     var e = new AnalysisResult.Evidence(500, "ASR", "销售下降 1.5%", "销售增长 25%");
     assertTrue(ver.supported(ctx, e));
-    assertFalse(ver.supportsClaim(ctx, e.claim(), e));
+
     assertFalse(ver.supported(ctx, new AnalysisResult.Evidence(500, "ASR", "下降15%亏损50元", "x")));
     assertFalse(ver.supported(ctx, new AnalysisResult.Evidence(500, "ASR", "50元", "x")));
     assertFalse(ver.supported(ctx, new AnalysisResult.Evidence(500, "ASR+OCR", "销售下降", "x")));
@@ -80,64 +80,6 @@ class ReviewRegressionTest {
         new AnalysisStatusService(ck, mock(AnalysisDispatchService.class))
             .current(1L, "g")
             .state());
-  }
-
-  @Test
-  void resumeValidDraftAndEnforceFinalCriticBudget() {
-
-    var ds = mock(DeepSeekUtils.class);
-    var t = mock(AgentTelemetry.class);
-    var cp = mock(AgentCheckpointService.class);
-    var events = mock(TaskEventService.class);
-    var context =
-        new VideoContext(
-            "test", "g", List.of(new VideoContext.VideoSegment(0, 1000, "evidence", null, null)));
-    var plan = new AgentState.AgentPlan("g", List.of("summarize"));
-    var res =
-        new AnalysisResult(
-            "draft",
-            List.of("claim"),
-            List.of(new AnalysisResult.Evidence(0, "ASR", "evidence", "claim")),
-            null,
-            null);
-    var ok =
-        new AgentState.CriticResult(
-            true,
-            null,
-            null,
-            null,
-            null,
-            List.of(new AgentState.ClaimCheck("claim", 0L, "ENTAILED", "fixture rationale")));
-    var draft = new AgentState("g", plan, res, null, 1);
-    var loop =
-        new AgentLoopService(
-            ds,
-            new LongVideoContextService(t, null, null, null, null),
-            cp,
-            t,
-            new EvidenceVerificationService(),
-            events,
-            2,
-            20000,
-            100,
-            0);
-    when(t.currentUsage()).thenReturn(new AgentTelemetry.BudgetUsage(0, 0));
-    when(cp.loadCriticState(1L, "g", AnalysisMode.GENERAL)).thenReturn(draft);
-    when(ds.execute(any(), any(), any(), any())).thenReturn(res);
-    when(ds.critique(any(), any(), any(), any())).thenReturn(ok);
-    var done = loop.run(1L, context);
-
-    assertTrue(done.critique().passed());
-    assertEquals(1, done.round());
-    verify(ds, never()).execute(any(), any(), any(), any());
-    when(cp.loadPlan(2L, "g", AnalysisMode.GENERAL)).thenReturn(plan);
-    when(ds.critique(any(), any(), any(), any()))
-        .thenAnswer(
-            i -> {
-              when(t.currentUsage()).thenReturn(new AgentTelemetry.BudgetUsage(101, 0));
-              return ok;
-            });
-    assertThrows(AgentLoopService.BudgetExceededException.class, () -> loop.run(2L, context));
   }
 
   @Test

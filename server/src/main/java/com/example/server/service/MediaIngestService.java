@@ -40,9 +40,9 @@ public class MediaIngestService {
     try {
       file.transferTo(temp);
       processes.probe(temp.toString());
-      String md5 = mediaService.calculateMd5(temp.toFile());
+      String hash = mediaService.calculateSha256(temp.toFile());
       return mediaService.saveUploadedMedia(
-          filename, minioUtils.uploadLocalFile(temp.toFile(), filename), userId, md5);
+          filename, minioUtils.uploadLocalFile(temp.toFile(), filename), userId, hash);
     } finally {
       java.nio.file.Files.deleteIfExists(temp);
     }
@@ -51,13 +51,23 @@ public class MediaIngestService {
   public MediaFile ingestUrl(String url, Long userId) throws Exception {
     if (url == null || url.isBlank()) throw new IllegalArgumentException("视频链接不能为空");
 
+    return ingestUrl(url, userId, java.util.function.Supplier::get);
+  }
+
+  MediaFile ingestUrl(
+      String url,
+      Long userId,
+      java.util.function.Function<java.util.function.Supplier<MediaFile>, MediaFile> commit)
+      throws Exception {
     File tempFile = null;
     try {
       tempFile = ytDlpUtils.downloadVideo(url);
+      if (tempFile.length() > 2147483648L) throw new IllegalArgumentException("视频超过 2 GiB");
       processes.probe(tempFile.toString());
-      String md5 = mediaService.calculateMd5(tempFile);
+      String hash = mediaService.calculateSha256(tempFile);
       String fileUrl = minioUtils.uploadLocalFile(tempFile);
-      return mediaService.saveUploadedMedia("WEB_" + tempFile.getName(), fileUrl, userId, md5);
+      String filename = "WEB_" + tempFile.getName();
+      return commit.apply(() -> mediaService.saveUploadedMedia(filename, fileUrl, userId, hash));
     } finally {
       // 这份文件只是搬运工，进了 MinIO 就别继续占着本地磁盘了。
       if (tempFile != null && tempFile.exists() && !tempFile.delete()) {

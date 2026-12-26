@@ -132,4 +132,18 @@ class AnalysisDispatchServiceTest {
     assertTrue(dispatch.isActive(8L, "goal"));
     verify(f.runs, times(2)).dispatch(any());
   }
+
+  @Test
+  void sameRequestReturnsOriginalRunAndRejectsChangedModeWithoutCharging() {
+    var f = fixture();
+    String key =
+        com.example.server.utils.AnalysisTaskKeys.active(
+            "media-7", com.example.server.utils.AnalysisTaskKeys.goalDigest("goal"));
+    when(f.runs.receipt(1L, "request")).thenReturn(new AnalysisRuns.Receipt(key, "run"));
+    assertEquals("run", f.service.lookup(media(), "goal", AnalysisMode.GENERAL, "request"));
+    assertThrows(
+        com.example.server.exception.BusinessException.class,
+        () -> f.service.lookup(media(), "goal", AnalysisMode.LEARNING, "request"));
+    verify(f.runs, never()).create(anyString(), any(), any(), any());
+  }
 }

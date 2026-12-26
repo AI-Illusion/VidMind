@@ -261,7 +261,12 @@ public class VideoContextService {
     }
     List<VideoContext.VideoSegment> segments =
         merge(transcriptResult.items(), frameResult.items(), durationMs);
-    if (segments.stream().noneMatch(s -> !s.transcript().isBlank() || !s.ocrTexts().isEmpty()))
+    if (segments.stream()
+        .noneMatch(
+            s ->
+                !s.transcript().isBlank()
+                    || !s.ocrTexts().isEmpty()
+                    || !s.evidenceFrames().isEmpty()))
       throw new IllegalStateException("视频未解析出有效语音或画面文字");
     return new VideoContext(videoPath, userGoal, segments);
   }
@@ -544,9 +549,6 @@ public class VideoContextService {
           candidate.timestampMs(),
           e);
       return new FrameOutcome(null, true, null);
-    }
-    if (ocrText == null || ocrText.isBlank()) {
-      return new FrameOutcome(null, false, null);
     }
     String frameUrl;
     try {

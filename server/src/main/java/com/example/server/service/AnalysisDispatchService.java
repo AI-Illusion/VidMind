@@ -49,6 +49,24 @@ public class AnalysisDispatchService {
 
   public SubmissionResult submit(
       MediaFile file, String goal, AgentFeedback revision, AnalysisMode mode) {
+    return submit(file, goal, revision, mode, null);
+  }
+
+  public String lookup(MediaFile file, String goal, AnalysisMode mode, String request) {
+    if (request == null) return null;
+    if (!request.matches("[a-zA-Z0-9_-]{1,80}")) throw new IllegalArgumentException("requestId 无效");
+    var saved = runs.receipt(file.getUserId(), request);
+    if (saved == null) return null;
+    String expected =
+        AnalysisTaskKeys.active(
+            AnalysisTaskKeys.mediaScope(file.getId()), AnalysisTaskKeys.goalDigest(goal, mode));
+    if (!expected.equals(saved.taskKey()))
+      throw new BusinessException(ErrorCode.CONFLICT, "requestId 已用于另一任务");
+    return saved.runId();
+  }
+
+  public SubmissionResult submit(
+      MediaFile file, String goal, AgentFeedback revision, AnalysisMode mode, String request) {
     var resolved = mode == null ? AnalysisMode.GENERAL : mode;
     Long id = file.getId();
     String key =
@@ -63,15 +81,23 @@ public class AnalysisDispatchService {
             resolved.name());
     try {
       if (isActive(id, goal, resolved)) return SubmissionResult.DUPLICATE;
-      if (!tryAcquireQuota(file.getUserId())) return SubmissionResult.RATE_LIMITED;
+
       runs.create(
           key,
           msg,
           () -> {
+            // Run and request keys have both been claimed before charging either bucket.
+            if (request != null) runs.remember(file.getUserId(), request, key, msg.getRunId());
+            requireAiQuota(file.getUserId());
             if (revision != null) aiService.stageRevision(revision, resolved);
             checkpoints.saveStage(id, goal, resolved, TaskStage.QUEUED);
           },
           null);
+    } catch (IllegalArgumentException invalid) {
+      throw invalid;
+    } catch (BusinessException error) {
+      if (error.errorCode() == ErrorCode.RATE_LIMITED) return SubmissionResult.RATE_LIMITED;
+      throw error;
     } catch (org.springframework.dao.DuplicateKeyException duplicate) {
       return SubmissionResult.DUPLICATE;
     } catch (RuntimeException e) {
@@ -131,23 +157,11 @@ public class AnalysisDispatchService {
   }
 
   private boolean tryAcquireQuota(Long userId) {
-    // Check both counters before charging either. The common hash tag keeps both keys on one shard.
-    var script =
-        new org.springframework.data.redis.core.script.DefaultRedisScript<Long>(
-            """
- local function used(k) return tonumber(redis.call('get',k) or '0') end
- if used(KEYS[1])>=tonumber(ARGV[1]) or used(KEYS[2])>=tonumber(ARGV[2]) then return 0 end
- for _,k in ipairs(KEYS) do if redis.call('incr',k)==1 then redis.call('expire',k,60) end end
- return 1
- """,
-            Long.class);
-    return Long.valueOf(1)
-        .equals(
-            redisTemplate.execute(
-                script,
-                java.util.List.of("limit:{ai}:user:" + userId, "limit:{ai}:global"),
-                String.valueOf(USER_REQUESTS_PER_MINUTE),
-                String.valueOf(GLOBAL_REQUESTS_PER_MINUTE)));
+    return TokenBuckets.take(
+        redisTemplate,
+        java.util.List.of("bucket:{ai}:user:" + userId, "bucket:{ai}:global"),
+        String.valueOf(USER_REQUESTS_PER_MINUTE),
+        String.valueOf(GLOBAL_REQUESTS_PER_MINUTE));
   }
 
   private String contentHash(Long mediaId) {

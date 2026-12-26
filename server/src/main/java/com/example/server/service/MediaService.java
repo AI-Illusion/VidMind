@@ -41,7 +41,7 @@ public class MediaService {
   private final QdrantVectorStore vectorStore;
   private final VideoContextService videoContextService;
 
-  private static final String MEDIA_MD5_KEY_PREFIX = "media:md5:";
+  private static final String MEDIA_HASH_KEY_PREFIX = "media:hash:";
   private static final Set<String> VIDEO_SUFFIXES =
       Set.of(".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v");
 
@@ -68,44 +68,58 @@ public class MediaService {
     this.videoContextService = videoContextService;
   }
 
-  public String calculateMd5(MultipartFile file) throws IOException {
+  public String calculateSha256(MultipartFile file) throws IOException {
     try (InputStream inputStream = file.getInputStream()) {
-      return calculateMd5(inputStream);
+      return calculateSha256(inputStream);
     }
   }
 
-  public String calculateMd5(File file) throws IOException {
+  public String calculateSha256(File file) throws IOException {
     try (InputStream inputStream = Files.newInputStream(file.toPath())) {
-      return calculateMd5(inputStream);
+      return calculateSha256(inputStream);
     }
   }
 
-  public void rememberContentHash(Long mediaId, String md5) {
-    if (mediaId == null || md5 == null || md5.isBlank()) return;
+  public void rememberContentHash(Long mediaId, String hash) {
+    if (mediaId == null || hash == null || hash.isBlank()) return;
     try {
-      redisTemplate.opsForValue().set(MEDIA_MD5_KEY_PREFIX + mediaId, md5);
+      redisTemplate.opsForValue().set(MEDIA_HASH_KEY_PREFIX + mediaId, hash);
     } catch (RuntimeException e) {
       log.warn("media_hash_cache_write_failed mediaId={}", mediaId, e);
     }
   }
 
-  public MediaFile saveUploadedMedia(String filename, String fileUrl, Long userId, String md5) {
+  @org.springframework.transaction.annotation.Transactional
+  public MediaFile saveUploadedMedia(String filename, String fileUrl, Long userId, String hash) {
     MediaFile mediaFile = new MediaFile();
     mediaFile.setFilename(normalizeVideoFilename(filename));
-    mediaFile.setFilePath(fileUrl);
+    String canonical = cleanup.acquire(hash, fileUrl);
+    mediaFile.setFilePath(canonical);
     mediaFile.setStatus("COMPLETED");
     mediaFile.setUploadTime(LocalDateTime.now());
     mediaFile.setUserId(userId);
-    mediaFile.setContentHash(md5);
-    try {
-      mediaFileMapper.insert(mediaFile);
-      rememberContentHash(mediaFile.getId(), md5);
-      invalidateUserList(userId);
-      return mediaFile;
-    } catch (RuntimeException e) {
-      removeUploadedObject(fileUrl, e);
-      throw e;
-    }
+    mediaFile.setContentHash(hash);
+    org.springframework.transaction.support.TransactionSynchronizationManager
+        .registerSynchronization(
+            new org.springframework.transaction.support.TransactionSynchronization() {
+              @Override
+              public void afterCompletion(int status) {
+                if (status == STATUS_ROLLED_BACK
+                    || (status == STATUS_COMMITTED && !fileUrl.equals(canonical))) {
+                  try {
+                    minioUtils.removeFile(fileUrl);
+                  } catch (RuntimeException e) {
+                    log.warn("unused_upload_cleanup_failed", e);
+                  }
+                }
+                if (status == STATUS_COMMITTED) {
+                  rememberContentHash(mediaFile.getId(), hash);
+                  invalidateUserList(userId);
+                }
+              }
+            });
+    mediaFileMapper.insert(mediaFile);
+    return mediaFile;
   }
 
   public List<MediaFile> listByUser(Long userId) {
@@ -142,7 +156,7 @@ public class MediaService {
 
   public String contentHash(Long mediaId) {
     try {
-      String cached = redisTemplate.opsForValue().get(MEDIA_MD5_KEY_PREFIX + mediaId);
+      String cached = redisTemplate.opsForValue().get(MEDIA_HASH_KEY_PREFIX + mediaId);
       if (cached != null && !cached.isBlank()) return cached;
     } catch (RuntimeException e) {
       log.warn("media_hash_cache_read_failed mediaId={}", mediaId, e);
@@ -158,7 +172,10 @@ public class MediaService {
   public void deleteOwnedMedia(Long mediaId, Long userId) {
     MediaFile mediaFile = requireOwnedMedia(mediaId, userId);
     if (mediaFileMapper.deleteById(mediaId) != 1) return;
-    cleanup.enqueue(mediaId, mediaFile.getFilePath(), checkpointService.loadContext(mediaId));
+    cleanup.enqueue(
+        mediaId,
+        cleanup.release(mediaFile.getContentHash(), mediaFile.getFilePath()),
+        checkpointService.loadContext(mediaId));
     org.springframework.transaction.support.TransactionSynchronizationManager
         .registerSynchronization(
             new org.springframework.transaction.support.TransactionSynchronization() {
@@ -168,6 +185,13 @@ public class MediaService {
                 invalidateUserList(userId);
               }
             });
+  }
+
+  public Long ownerId(Long mediaId) {
+    var row =
+        mediaFileMapper.selectOne(
+            new QueryWrapper<MediaFile>().select("user_id").eq("id", mediaId));
+    return row == null ? null : row.getUserId();
   }
 
   public boolean exists(Long mediaId) {
@@ -193,7 +217,7 @@ public class MediaService {
         () ->
             redisTemplate.delete(
                 List.of(
-                    MEDIA_MD5_KEY_PREFIX + mediaId,
+                    MEDIA_HASH_KEY_PREFIX + mediaId,
                     "transcription:active:" + mediaId,
                     "transcription:state:" + mediaId,
                     "transcription:state:" + mediaId + ":partial")));
@@ -263,8 +287,8 @@ public class MediaService {
     return mediaFile;
   }
 
-  private String calculateMd5(InputStream inputStream) throws IOException {
-    MessageDigest digest = md5Digest();
+  private String calculateSha256(InputStream inputStream) throws IOException {
+    MessageDigest digest = sha256Digest();
     byte[] buffer = new byte[8192];
     int read;
     while ((read = inputStream.read(buffer)) != -1) {
@@ -273,11 +297,11 @@ public class MediaService {
     return HexFormat.of().formatHex(digest.digest());
   }
 
-  private MessageDigest md5Digest() {
+  private MessageDigest sha256Digest() {
     try {
-      return MessageDigest.getInstance("MD5");
+      return MessageDigest.getInstance("SHA-256");
     } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException("MD5 is not available", e);
+      throw new IllegalStateException("SHA-256 is not available", e);
     }
   }
 
@@ -301,15 +325,6 @@ public class MediaService {
   private String fileSuffix(String filename) {
     int dot = filename.lastIndexOf('.');
     return dot >= 0 ? filename.substring(dot) : "";
-  }
-
-  private void removeUploadedObject(String fileUrl, RuntimeException originalError) {
-    try {
-      minioUtils.removeFile(fileUrl);
-    } catch (RuntimeException cleanupError) {
-      originalError.addSuppressed(cleanupError);
-      log.warn("uploaded_object_rollback_failed path={}", fileUrl, cleanupError);
-    }
   }
 
   public List<MediaFile> page(Long userId, Long before, int limit, String query) {

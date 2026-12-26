@@ -26,7 +26,11 @@ class AgentCheckpointServiceTest {
     StringRedisTemplate redis = mock(StringRedisTemplate.class);
     AgentCheckpointRepository repository = mock(AgentCheckpointRepository.class);
     AgentCheckpointService service =
-        new AgentCheckpointService(redis, new ObjectMapper(), repository);
+        new AgentCheckpointService(
+            redis,
+            new ObjectMapper(),
+            repository,
+            mock(org.springframework.jdbc.core.JdbcTemplate.class));
     AgentState.AgentPlan plan = new AgentState.AgentPlan("重新审查", List.of("核验第一条结论"));
 
     service.stageRevision(7L, "审查视频", AnalysisMode.REVIEW, plan);
@@ -62,5 +66,24 @@ class AgentCheckpointServiceTest {
             eq("revision"),
             eq(TaskStage.REVISION_APPLIED),
             any());
+  }
+
+  @Test
+  void aDifferentModelOrPromptRevisionCannotResumeAnOldNotebook() {
+    var redis = mock(StringRedisTemplate.class);
+    var repo = mock(AgentCheckpointRepository.class);
+    var service =
+        new AgentCheckpointService(
+            redis,
+            new ObjectMapper(),
+            repo,
+            mock(org.springframework.jdbc.core.JdbcTemplate.class));
+    service.configureAgent("model1", "one");
+    String before = service.version();
+    service.configureAgent("model2", "one");
+    org.junit.jupiter.api.Assertions.assertNotEquals(before, service.version());
+    String after = service.version();
+    service.configureAgent("model2", "two");
+    org.junit.jupiter.api.Assertions.assertNotEquals(after, service.version());
   }
 }

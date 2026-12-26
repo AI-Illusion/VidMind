@@ -58,6 +58,30 @@ public class AnalysisRuns {
     stage.run();
   }
 
+  public record Receipt(String taskKey, String runId) {}
+
+  public Receipt receipt(Long user, String request) {
+    return db.query(
+        "select task_key,run_id from analysis_requests where user_id=? and request_id=?",
+        rs -> rs.next() ? new Receipt(rs.getString(1), rs.getString(2)) : null,
+        user,
+        request);
+  }
+
+  void remember(Long user, String request, String key, String run) {
+    db.update(
+        "insert into analysis_requests(user_id,request_id,task_key,run_id) values(?,?,?,?)",
+        user,
+        request,
+        key,
+        run);
+  }
+
+  @Scheduled(fixedDelay = 3600000)
+  public void pruneReceipts() {
+    db.update("delete from analysis_requests where created_at<now()-interval 7 day limit 10000");
+  }
+
   public boolean active(String key) {
     return !db.queryForList("SELECT 1 FROM analysis_runs WHERE task_key=?", Integer.class, key)
         .isEmpty();
@@ -74,7 +98,43 @@ public class AnalysisRuns {
         "SELECT attempts FROM analysis_runs WHERE run_id=?", Integer.class, id);
   }
 
+  // The incremented attempt is a fencing token. Hold the run row only during short commits.
+  private record Claim(String run, int attempt, JdbcTemplate db) {}
+
+  private static final ThreadLocal<Claim> CURRENT = new ThreadLocal<>();
+
+  public void bind(String id, int attempt) {
+    CURRENT.set(new Claim(id, attempt, db));
+  }
+
+  public static void clearClaim() {
+    CURRENT.remove();
+  }
+
+  public static String claimedRun() {
+    var claim = CURRENT.get();
+    return claim == null ? null : claim.run();
+  }
+
+  public static void guard() {
+    var claim = CURRENT.get();
+    if (claim != null
+        && claim
+            .db()
+            .queryForList(
+                "select 1 from analysis_runs where run_id=? and attempts=? for update",
+                Integer.class,
+                claim.run(),
+                claim.attempt())
+            .isEmpty()) throw new IllegalStateException("任务已结束或由新执行者接管");
+  }
+
   public void finish(String id) {
+    var claim = CURRENT.get();
+    if (claim != null) {
+      db.update("delete from analysis_runs where run_id=? and attempts=?", id, claim.attempt());
+      return;
+    }
     db.update("DELETE FROM analysis_runs WHERE run_id=?", id);
   }
 
@@ -124,6 +184,11 @@ public class AnalysisRuns {
   }
 
   boolean removeFailed(String id, boolean onlyUnclaimed) {
+    var claim = CURRENT.get();
+    if (claim != null && !onlyUnclaimed)
+      return db.update(
+              "delete from analysis_runs where run_id=? and attempts=?", id, claim.attempt())
+          == 1;
     String gate = onlyUnclaimed ? " AND attempts=0" : "";
     return db.update("DELETE FROM analysis_runs WHERE run_id=?" + gate, id) == 1;
   }

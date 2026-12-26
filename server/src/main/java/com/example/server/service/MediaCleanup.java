@@ -21,12 +21,35 @@ public class MediaCleanup {
     this.json = json;
   }
 
+  // Serialize acquisition and last-reference removal on the same SHA-256 row.
+  String acquire(String hash, String uploaded) {
+    db.update(
+        "insert into media_assets(sha256,file_path,ref_count) values(?,?,1) on duplicate key update ref_count=ref_count+1",
+        hash,
+        uploaded);
+    return db.queryForObject(
+        "select file_path from media_assets where sha256=? for update", String.class, hash);
+  }
+
+  String release(String hash, String source) {
+    if (hash == null || hash.length() != 64) return source;
+    if (db.update(
+            "update media_assets set ref_count=ref_count-1 where sha256=? and file_path=? and ref_count>0",
+            hash,
+            source)
+        != 1) return null;
+    return db.update("delete from media_assets where sha256=? and ref_count=0", hash) == 1
+        ? source
+        : null;
+  }
+
   public void enqueue(Long id, String source, com.example.server.dto.VideoContext context) {
     var paths = new java.util.LinkedHashSet<String>();
     if (source != null && source.startsWith("http")) paths.add(source);
     if (context != null)
       context.segments().stream()
           .flatMap(s -> s.evidenceFrames().stream())
+          .map(com.example.server.dto.VideoContext::frameObject)
           .filter(f -> objects.isManagedFile(f, "evidence-frames"))
           .forEach(paths::add);
     try {
@@ -34,6 +57,7 @@ public class MediaCleanup {
           "INSERT INTO media_cleanup(media_id,paths) VALUES(?,?)",
           id,
           json.writeValueAsString(paths));
+      db.update("DELETE FROM document_versions WHERE media_id=?", id);
       db.update("DELETE FROM agent_checkpoints WHERE media_id=?", id);
       db.update("DELETE FROM transcription_jobs WHERE media_id=?", id);
       db.update("DELETE FROM failed_analysis_tasks WHERE media_id=?", id);

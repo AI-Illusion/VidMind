@@ -10,12 +10,12 @@ import java.util.regex.Pattern;
 
 public final class AnalysisTaskKeys {
 
-  private static final Pattern MD5_PATTERN = Pattern.compile("[a-fA-F0-9]{32}");
+  private static final Pattern HASH_PATTERN = Pattern.compile("(?:[a-fA-F0-9]{32}){1,2}");
 
   private AnalysisTaskKeys() {}
 
   public static String normalizeContentHash(Long mediaId, String contentHash) {
-    if (contentHash != null && MD5_PATTERN.matcher(contentHash).matches()) {
+    if (contentHash != null && HASH_PATTERN.matcher(contentHash).matches()) {
       return contentHash.toLowerCase(Locale.ROOT);
     }
     return "media-" + mediaId;
@@ -85,7 +85,7 @@ public final class AnalysisTaskKeys {
    * contentHash 而非 goal 复用。
    */
   public static String contextOwner(String contentHash) {
-    return "analysis:context-owner:" + contentHash;
+    return "analysis:context-owner:v3:" + contentHash;
   }
 
   /** 内容级预处理锁：同一视频被不同目标同时提交时，只允许一个消费者真正跑 ASR/OCR， 其余等待后直接复用，避免重复烧算力与第三方额度。 */

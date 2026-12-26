@@ -48,7 +48,11 @@ class ChunkUploadServiceTest {
     when(ledger.completed(anyString(), anyLong())).thenReturn(null);
     when(hashes.putIfAbsent(anyString(), any(), any())).thenReturn(true);
     when(hashes.entries(KEY)).thenReturn(metadata);
-    when(sets.members(KEY + ":parts")).thenReturn(Set.of("0", "1"));
+    String digest =
+        java.util.HexFormat.of()
+            .formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(new byte[] {1, 2, 3}));
+    when(ledger.parts(UPLOAD_ID)).thenReturn(Map.of(0, digest, 1, digest));
     // Model Redis deletions so a test observes the actual post-merge status.
     doAnswer(
             call -> {
@@ -188,7 +192,6 @@ class ChunkUploadServiceTest {
     verify(ledger, times(1))
         .finish(eq(UPLOAD_ID), eq(2), anyString(), anyString(), eq(7L), anyString());
     verify(redis).expire(KEY, 1, TimeUnit.DAYS);
-    verify(redis).expire(KEY + ":parts", 1, TimeUnit.DAYS);
     verify(minio, never()).removeObject(anyString());
   }
 
@@ -224,5 +227,32 @@ class ChunkUploadServiceTest {
     assertSame(media, service.complete(UPLOAD_ID, 7L));
     verify(ledger, times(1))
         .finish(eq(UPLOAD_ID), eq(2), anyString(), anyString(), eq(7L), anyString());
+  }
+
+  @Test
+  void redisEvictionRecoversOwnedProgress() {
+    when(hashes.entries(KEY)).thenReturn(Map.of());
+    when(ledger.metadata(UPLOAD_ID))
+        .thenReturn(Map.of("userId", "7", "totalChunks", "2", "filename", "sample.mp4"));
+    assertEquals(Set.of(0, 1), service.uploadedChunks(UPLOAD_ID, 7L));
+    verify(hashes).putAll(eq(KEY), anyMap());
+    assertThrows(SecurityException.class, () -> service.uploadedChunks(UPLOAD_ID, 8L));
+  }
+
+  @Test
+  void readyPartIsNotRewritten() throws Exception {
+    when(ledger.alreadyStored(eq(UPLOAD_ID), eq(0), anyString())).thenReturn(true);
+    service.uploadChunk(UPLOAD_ID, 0, 2, new MockMultipartFile("file", new byte[] {1}), 7L);
+    verify(minio, never()).uploadObject(anyString(), any(), anyLong(), anyString());
+  }
+
+  @Test
+  void corruptObjectCannotBeMerged() {
+    when(ledger.parts(UPLOAD_ID)).thenReturn(Map.of(0, "wrong", 1, "wrong"));
+    assertThrows(
+        com.example.server.exception.BusinessException.class,
+        () -> service.complete(UPLOAD_ID, 7L));
+    verify(ledger, never())
+        .finish(anyString(), anyInt(), anyString(), anyString(), anyLong(), anyString());
   }
 }

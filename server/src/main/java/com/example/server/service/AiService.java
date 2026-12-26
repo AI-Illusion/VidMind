@@ -12,11 +12,6 @@ import com.example.server.entity.MediaFile;
 import com.example.server.mapper.MediaFileMapper;
 import com.example.server.service.mode.ModeRegistry;
 import com.example.server.utils.AnalysisTaskKeys;
-import com.example.server.utils.DeepSeekUtils;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.langchain4j.agent.tool.ToolSpecification;
-import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -62,8 +57,6 @@ public class AiService {
   private final RedissonClient redissonClient;
   private final StringRedisTemplate redisTemplate;
   private final ModeRegistry modeRegistry;
-  private final DeepSeekUtils deepSeekUtils;
-  private final ObjectMapper objectMapper;
 
   public AiService(
       MediaFileMapper mediaFileMapper,
@@ -76,9 +69,7 @@ public class AiService {
       TaskEventService taskEventService,
       RedissonClient redissonClient,
       StringRedisTemplate redisTemplate,
-      ModeRegistry modeRegistry,
-      DeepSeekUtils deepSeekUtils,
-      ObjectMapper objectMapper) {
+      ModeRegistry modeRegistry) {
     this.mediaFileMapper = mediaFileMapper;
     this.videoContextService = videoContextService;
     this.longVideoContextService = longVideoContextService;
@@ -90,8 +81,6 @@ public class AiService {
     this.redissonClient = redissonClient;
     this.redisTemplate = redisTemplate;
     this.modeRegistry = modeRegistry;
-    this.deepSeekUtils = deepSeekUtils;
-    this.objectMapper = objectMapper;
   }
 
   /** 兼容旧调用方:未指定模式时按 GENERAL 分析。 */
@@ -329,15 +318,13 @@ public class AiService {
                     : checkpointService.loadResult(mediaId, originalGoal, resolvedMode);
             String historyKey = followUpHistoryKey(mediaId, originalGoal, resolvedMode);
             List<String> history = loadFollowUpHistory(historyKey, mediaId);
-            String evidenceSummary =
-                retrieveEvidenceWithFunctionCalling(mediaId, context, question);
-            String followUpGoal =
-                contextualQuestion(originalGoal, previous, question, history, evidenceSummary);
+            String followUpGoal = contextualQuestion(originalGoal, previous, question, history);
             VideoContext followUpContext =
                 new VideoContext(context.source(), followUpGoal, context.segments());
             String answer =
                 TaskStatus.completed(
-                        agentLoopService.run(null, followUpContext, modeRegistry.of(resolvedMode)))
+                        agentLoopService.followUp(
+                            mediaId, followUpContext, modeRegistry.of(resolvedMode)))
                     .result();
             saveFollowUpHistory(historyKey, mediaId, question, answer);
             return answer;
@@ -392,7 +379,8 @@ public class AiService {
         normalized.correctedTasks().isEmpty()
             ? null
             : new AgentState.AgentPlan(goal, normalized.correctedTasks());
-    checkpointService.stageRevision(normalized.mediaId(), goal, resolvedMode, correctedPlan);
+    checkpointService.stageRevision(
+        normalized.mediaId(), goal, resolvedMode, correctedPlan, normalized.sectionId());
   }
 
   public String revisionGoal(AgentFeedback feedback) {
@@ -420,6 +408,14 @@ public class AiService {
     MediaFile mediaFile = mediaFileMapper.selectById(mediaId);
     if (mediaFile == null) throw new IllegalArgumentException("media does not exist: " + mediaId);
 
+    if (!mediaId.equals(sourceMediaId)) {
+      MediaFile source = mediaFileMapper.selectById(sourceMediaId);
+      if (source == null
+          || mediaFile.getUserId() == null
+          || !mediaFile.getUserId().equals(source.getUserId())
+          || mediaFile.getContentHash() == null
+          || !mediaFile.getContentHash().equals(source.getContentHash())) return false;
+    }
     VideoContext sourceContext = checkpointService.loadContext(sourceMediaId);
     if (sourceContext == null) return false;
     VideoContext local = checkpointService.loadContext(mediaId);
@@ -427,11 +423,8 @@ public class AiService {
       checkpointService.saveContext(
           mediaId, reusableContext(mediaFile.getFilePath(), sourceContext));
     }
-    if (state.plan() != null) checkpointService.savePlan(mediaId, state.goal(), mode, state.plan());
-    checkpointService.saveResult(
-        mediaId,
-        new AgentState(state.goal(), state.plan(), state.result(), state.critique(), state.round()),
-        mode);
+    var sourceBook = checkpointService.notebook(sourceMediaId, state.goal(), mode);
+    checkpointService.publish(mediaId, state, mode, sourceBook);
     persistResult(mediaFile, state, (local == null ? sourceContext : local).transcriptText());
     return true;
   }
@@ -456,11 +449,7 @@ public class AiService {
   }
 
   private String contextualQuestion(
-      String originalGoal,
-      AgentState previous,
-      String question,
-      List<String> history,
-      String evidenceSummary) {
+      String originalGoal, AgentState previous, String question, List<String> history) {
     StringBuilder sb = new StringBuilder("这是对同一视频的继续追问。请结合原始视频证据和已有分析回答当前问题。\n");
     if (originalGoal != null && !originalGoal.isBlank()) {
       sb.append("原始目标：").append(originalGoal).append("\n");
@@ -475,9 +464,6 @@ public class AiService {
       for (String item : history) {
         sb.append(limit(item, 800)).append("\n");
       }
-    }
-    if (evidenceSummary != null && !evidenceSummary.isBlank()) {
-      sb.append("Function Calling 检索到的证据：\n").append(limit(evidenceSummary, 5000)).append("\n");
     }
     String current = "\n当前追问：" + question;
     return limit(sb.toString(), Math.max(0, 12000 - current.length())) + current;
@@ -518,92 +504,8 @@ public class AiService {
         + AnalysisTaskKeys.goalDigest(scopedGoal, mode);
   }
 
-  /** 轻量 Function Calling：让模型通过 searchEvidence 工具检索视频证据， 再把检索结果摘要返回给上层。任何异常都不会阻断追问主流程。 */
-  private String retrieveEvidenceWithFunctionCalling(
-      Long mediaId, VideoContext context, String question) {
-    try {
-      ToolSpecification searchTool =
-          ToolSpecification.builder()
-              .name("searchEvidence")
-              .description("在视频的时间轴证据中检索与问题相关的片段，返回时间戳、语音文字和 OCR 文本。")
-              .parameters(
-                  JsonObjectSchema.builder()
-                      .addStringProperty("query", "检索关键词或问题描述")
-                      .required("query")
-                      .build())
-              .build();
-
-      String systemPrompt =
-          """
-                    你是视频证据检索助手。根据用户的追问，调用 searchEvidence 工具检索相关视频证据。
-                    如果一次检索不够，可以多次调用。最后用简短中文总结检索到的证据要点。
-                    """;
-      String userPrompt = "当前追问：" + question;
-
-      return deepSeekUtils.chatWithTools(
-          "FOLLOW_UP_RETRIEVAL",
-          systemPrompt,
-          userPrompt,
-          List.of(searchTool),
-          arguments -> {
-            String query = extractQuery(arguments);
-            VideoContext searchContext =
-                new VideoContext(context.source(), query, context.segments());
-            List<VideoEvidenceHit> hits =
-                longVideoContextService.searchEvidence(mediaId, searchContext);
-            return formatHits(hits);
-          },
-          3);
-    } catch (AgentExecutionBudget.DeadlineExceededException e) {
-      throw e;
-    } catch (Exception e) {
-      log.warn("Function Calling 检索证据失败，跳过增强检索 mediaId={}", mediaId, e);
-      return "";
-    }
-  }
-
-  private String extractQuery(String arguments) {
-    try {
-      JsonNode node = objectMapper.readTree(arguments);
-      JsonNode query = node.get("query");
-      if (query == null
-          || !query.isTextual()
-          || query.asText().isBlank()
-          || query.asText().length() > 500) throw new IllegalArgumentException("无效检索词");
-      return query.asText().trim();
-    } catch (Exception e) {
-      throw new IllegalArgumentException("searchEvidence 需要 1 至 500 字的 query", e);
-    }
-  }
-
   private String limit(String value, int max) {
     return value.length() <= max ? value : value.substring(0, max);
-  }
-
-  private String formatHits(List<VideoEvidenceHit> hits) {
-    if (hits == null || hits.isEmpty()) {
-      return "未检索到相关证据";
-    }
-    StringBuilder sb = new StringBuilder();
-    int limit = Math.min(hits.size(), 5);
-    for (int i = 0; i < limit; i++) {
-      VideoEvidenceHit hit = hits.get(i);
-      sb.append(i + 1)
-          .append(". [")
-          .append(hit.startMs())
-          .append("ms-")
-          .append(hit.endMs())
-          .append("ms] ")
-          .append(hit.snippet() == null ? "" : hit.snippet())
-          .append("\n");
-      if (hit.transcript() != null && !hit.transcript().isBlank()) {
-        sb.append("语音：").append(limit(hit.transcript(), 600)).append("\n");
-      }
-      if (hit.ocrTexts() != null && !hit.ocrTexts().isEmpty()) {
-        sb.append("OCR：").append(limit(String.join(" ", hit.ocrTexts()), 300)).append("\n");
-      }
-    }
-    return sb.toString();
   }
 
   private void persistResult(MediaFile mediaFile, AgentState agentState, String transcript) {
@@ -612,7 +514,7 @@ public class AiService {
     update.setId(mediaFile.getId());
     update.setAiSummary(agentState.result().toMarkdown());
     // Do not write back the stale transcript loaded before the long-running analysis.
-    mediaFileMapper.updateById(update);
+    if (AnalysisRuns.claimedRun() == null) mediaFileMapper.updateById(update);
     // Preserve the existing analysis-to-transcript behavior without overwriting
     // a separate transcription that completed while the Agent was running.
     if (transcript != null && !transcript.isBlank()) {

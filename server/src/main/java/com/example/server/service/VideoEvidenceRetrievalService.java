@@ -58,10 +58,15 @@ public class VideoEvidenceRetrievalService {
     List<Double> queryEmbedding = embed(intent.semanticQuery());
     Map<String, Double> vectorScores = vectorScores(mediaId, queryEmbedding);
 
+    var scores =
+        HybridRanking.rank(
+            chunks,
+            c -> c,
+            c -> vectorScores.getOrDefault(chunkKey(c), cosine(queryEmbedding, c.embedding())),
+            intent);
     List<ScoredChunk> rankedChunks =
         chunks.stream()
-            .map(
-                chunk -> new ScoredChunk(chunk, score(intent, queryEmbedding, vectorScores, chunk)))
+            .map(chunk -> new ScoredChunk(chunk, scores.getOrDefault(chunk, 0.0)))
             .sorted(Comparator.comparingDouble(ScoredChunk::score).reversed())
             .limit(TOP_K)
             .toList();
@@ -69,6 +74,7 @@ public class VideoEvidenceRetrievalService {
       telemetry.valueCurrent("retrievalTopScore", rankedChunks.get(0).score());
       telemetry.incrementCurrent("retrievalChunks", rankedChunks.size());
     }
+    var seen = new java.util.HashSet<Long>();
     return rankedChunks.stream()
         .flatMap(
             chunk ->
@@ -78,6 +84,7 @@ public class VideoEvidenceRetrievalService {
             Comparator.comparingDouble(ScoredSegment::score)
                 .reversed()
                 .thenComparingLong(result -> result.segment().startMs()))
+        .filter(result -> seen.add(result.segment().startMs()))
         .toList();
   }
 
@@ -93,19 +100,6 @@ public class VideoEvidenceRetrievalService {
       // 向量库挂了仍可走内存向量和关键词，别让检索基础设施拖垮分析主链路。
       telemetry.incrementCurrent("vectorStoreFallbacks", 1);
     }
-  }
-
-  private double score(
-      VideoRetrievalIntent intent,
-      List<Double> queryEmbedding,
-      Map<String, Double> vectorScores,
-      VideoChunk chunk) {
-    Double remoteScore = vectorScores.get(chunkKey(chunk));
-    double semanticScore =
-        remoteScore == null ? cosine(queryEmbedding, chunk.embedding()) : remoteScore;
-    return semanticScore * 0.6
-        + termScore(intent.keywords(), searchableText(chunk)) * 0.25
-        + termScore(intent.visualKeywords(), visualText(chunk)) * 0.15;
   }
 
   private Map<String, Double> vectorScores(Long mediaId, List<Double> queryEmbedding) {
@@ -153,22 +147,6 @@ public class VideoEvidenceRetrievalService {
         abbreviate(preferred),
         segment.transcript(),
         ocrTexts);
-  }
-
-  private String searchableText(VideoChunk chunk) {
-    return String.join(
-        " ",
-        chunk.segmentSummary(),
-        String.join(" ", chunk.keywords()),
-        chunk.rawSegments().stream()
-            .map(s -> s.transcript() + " " + String.join(" ", s.ocrTexts()))
-            .collect(java.util.stream.Collectors.joining(" ")));
-  }
-
-  private String visualText(VideoChunk chunk) {
-    return chunk.rawSegments().stream()
-        .flatMap(segment -> normalizedOcrTexts(segment).stream())
-        .collect(java.util.stream.Collectors.joining(" "));
   }
 
   private List<String> normalizedOcrTexts(VideoContext.VideoSegment segment) {

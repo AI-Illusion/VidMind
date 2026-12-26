@@ -16,6 +16,35 @@ import org.junit.jupiter.api.Test;
 
 class AnalysisControllerTest {
   @Test
+  void documentHistoryChecksOwnershipBeforeListingVersions() {
+    var media = mock(MediaService.class);
+    var store = mock(AgentCheckpointService.class);
+    var controller =
+        new AnalysisController(
+            mock(AiService.class),
+            mock(AnalysisDispatchService.class),
+            store,
+            mock(AgentEvaluationService.class),
+            mock(AgentTelemetry.class),
+            media,
+            mock(TaskEventService.class),
+            mock(AnalysisStatusService.class),
+            mock(ModeRouter.class),
+            Runnable::run);
+    when(media.requireOwnedMetadata(7L, 4L)).thenThrow(new SecurityException());
+    org.junit.jupiter.api.Assertions.assertThrows(
+        SecurityException.class, () -> controller.history(7L, 4L));
+    verifyNoInteractions(store);
+    var entries =
+        List.of(
+            new AgentCheckpointService.HistoryEntry(
+                8L, "archived", java.time.LocalDateTime.now(), true));
+    when(store.history(7L)).thenReturn(entries);
+    assertEquals(entries, controller.history(7L, 3L).data());
+    verify(media).requireOwnedMetadata(7L, 3L);
+  }
+
+  @Test
   void revisionUsesBodyModeWhenQueryIsMissingAndAllowsExplicitQueryOverride() {
     AiService ai = mock(AiService.class);
     AnalysisDispatchService dispatch = mock(AnalysisDispatchService.class);
@@ -39,7 +68,18 @@ class AnalysisControllerTest {
             Runnable::run);
     AgentFeedback feedback =
         new AgentFeedback(
-            7L, "goal", "LEARNING", null, null, null, null, List.of("new task"), null, null, null);
+            7L,
+            "goal",
+            "LEARNING",
+            null,
+            null,
+            null,
+            null,
+            List.of("new task"),
+            null,
+            null,
+            null,
+            null);
 
     assertEquals(202, controller.reviseAgentResult(feedback, null, 3L).getStatusCode().value());
     verify(dispatch).submit(owned, "goal", feedback, AnalysisMode.LEARNING);

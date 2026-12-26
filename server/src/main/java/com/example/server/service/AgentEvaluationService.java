@@ -31,7 +31,6 @@ public class AgentEvaluationService {
     AnalysisMode resolvedMode = mode == null ? AnalysisMode.GENERAL : mode;
     VideoContext context = checkpointService.loadContext(mediaId);
     AgentState state = checkpointService.loadResult(mediaId, goal, resolvedMode);
-    if (state == null) state = checkpointService.loadCriticState(mediaId, goal, resolvedMode);
 
     List<AgentFeedback> feedback =
         checkpointService.loadFeedback(mediaId).stream()
@@ -57,43 +56,11 @@ public class AgentEvaluationService {
     AnalysisResult result = state == null ? null : state.result();
     Map<String, Object> metrics = new LinkedHashMap<>();
     metrics.put("structuredValid", AgentLoopService.isResultValid(result, null));
-    metrics.put(
-        "criticStatus",
-        state == null || state.critique() == null
-            ? "PENDING"
-            : state.critique().passed() ? "PASSED" : "NEEDS_REVIEW");
+    metrics.put("needsReview", state != null && !state.uncertainty().isBlank());
+    metrics.put("citations", result == null ? 0 : result.evidence().size());
     metrics.put("citationMatchRate", evidenceSupportRate(context, result));
     metrics.put("timestampCoverageRate", timestampCoverageRate(context, result));
     metrics.put("evidenceSupportRate", metrics.get("citationMatchRate"));
-    var counts =
-        new java.util.EnumMap<EvidenceVerificationService.Verdict, Integer>(
-            EvidenceVerificationService.Verdict.class);
-    int total = result == null ? 0 : result.conclusions().size();
-    if (result != null)
-      for (String claim : result.conclusions()) {
-        var verdict = evidenceVerificationService.assess(context, claim, result, state.critique());
-        counts.merge(verdict, 1, Integer::sum);
-      }
-    int direct = counts.getOrDefault(EvidenceVerificationService.Verdict.DIRECT, 0);
-    int reviewed = counts.getOrDefault(EvidenceVerificationService.Verdict.MODEL_REVIEWED, 0);
-    metrics.put("modelReviewedClaims", reviewed);
-    int unknown = counts.getOrDefault(EvidenceVerificationService.Verdict.UNVERIFIED, 0);
-    int conflicts = counts.getOrDefault(EvidenceVerificationService.Verdict.CONTRADICTED, 0);
-    metrics.put(
-        "claimBindingRate", total == 0 ? 0d : (double) (direct + unknown + reviewed) / total);
-    metrics.put("claimEvidenceSupportRate", total == 0 ? 0d : (double) direct / total);
-    metrics.put("contradictedClaims", conflicts);
-    metrics.put("unverifiedClaims", unknown);
-    metrics.put("missingClaims", total - direct - unknown - reviewed - conflicts);
-    metrics.put(
-        "semanticStatus",
-        conflicts > 0
-            ? "CONTRADICTED"
-            : total == 0 || direct + unknown + reviewed < total
-                ? "MISSING"
-                : unknown > 0 ? "UNVERIFIED" : reviewed > 0 ? "MODEL_REVIEWED" : "DIRECT_QUOTE");
-    metrics.put(
-        "criticPassed", state != null && state.critique() != null && state.critique().passed());
     return metrics;
   }
 

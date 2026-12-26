@@ -92,7 +92,7 @@ class InfrastructureSmokeTest {
             Integer.class),
         "requires an empty disposable vidmind_ci");
     var fly = Flyway.configure().dataSource(ds).callbacks(new LegacySchemaPreflight()).load();
-    assertTrue(fly.migrate().migrationsExecuted >= 6);
+    assertTrue(fly.migrate().migrationsExecuted >= 8);
     assertEquals(0, fly.migrate().migrationsExecuted);
     db.update(
         "INSERT INTO media_files(id,user_id,filename,status,file_path) VALUES(7,1,'test.mp4','COMPLETED','fixture')");
@@ -115,6 +115,33 @@ class InfrastructureSmokeTest {
     assertFalse(runs.active("test"));
     tx.executeWithoutResult(s -> runs.create("test", msg, () -> {}, null));
     assertTrue(runs.active("test"));
+    var ledger = new UploadLedger(db, null, null, null, null);
+    String upload = java.util.UUID.randomUUID().toString();
+    ledger.begin(upload, 1L, 2, "sample.mp4", 6000000L, "b".repeat(64));
+    assertEquals("sample.mp4", ledger.metadata(upload).get("filename"));
+    assertFalse(ledger.alreadyStored(upload, 0, "a".repeat(64)));
+    assertTrue(ledger.parts(upload).isEmpty());
+    ledger.markReady(upload, 0);
+    assertTrue(ledger.alreadyStored(upload, 0, "a".repeat(64)));
+    assertEquals("a".repeat(64), ledger.parts(upload).get(0));
+    assertThrows(
+        com.example.server.exception.BusinessException.class,
+        () -> ledger.alreadyStored(upload, 0, "c".repeat(64)));
+    var assets = new MediaCleanup(db, null, null, null);
+    String hash = "e".repeat(64);
+    tx.executeWithoutResult(
+        ignore -> {
+          assertEquals("source", assets.acquire(hash, "source"));
+          assertEquals("source", assets.acquire(hash, "copy"));
+          assertNull(assets.release(hash, "source"));
+          assertEquals("source", assets.release(hash, "source"));
+        });
+    runs.remember(1L, "req", "test", msg.getRunId());
+    assertEquals(msg.getRunId(), runs.receipt(1L, "req").runId());
+    assertNull(runs.receipt(2L, "req"));
+    assertThrows(
+        org.springframework.dao.DuplicateKeyException.class,
+        () -> runs.remember(1L, "req", "test", "duplicate"));
     doThrow(new IllegalStateException("ambiguous ack"))
         .doNothing()
         .when(mq)
@@ -128,6 +155,48 @@ class InfrastructureSmokeTest {
             org.mockito.ArgumentMatchers.<AnalysisTaskMsg>argThat(
                 m -> msg.getRunId().equals(m.getRunId()) && "中文摘要".equals(m.getUserGoal())));
     assertEquals(1, runs.begin("test", msg.getRunId()));
+    runs.bind(msg.getRunId(), 1);
+    try {
+      AnalysisRuns.guard();
+      var store =
+          new AgentCheckpointService(
+              mock(
+                  org.springframework.data.redis.core.StringRedisTemplate.class,
+                  RETURNS_DEEP_STUBS),
+              new ObjectMapper(),
+              mock(com.example.server.repository.AgentCheckpointRepository.class),
+              db);
+      var draft =
+          new com.example.server.dto.AgentState(
+              "goal",
+              null,
+              new com.example.server.dto.AnalysisResult(
+                  "历史测试", List.of(), List.of(), List.of(), List.of(), "测试正文"),
+              "",
+              1);
+      var mode = com.example.server.dto.AnalysisMode.LEARNING;
+      tx.executeWithoutResult(
+          done -> {
+            store.saveResult(7L, draft, mode);
+            store.saveResult(7L, draft, mode);
+          });
+      assertEquals(
+          draft.result().toMarkdown(),
+          db.queryForObject("select ai_summary from media_files where id=7", String.class));
+      var versions = store.versions(7L, "goal", mode);
+      assertEquals(1, versions.size());
+      assertTrue(store.document(7L, versions.getFirst().id()).contains("测试正文"));
+      assertThrows(
+          java.util.NoSuchElementException.class,
+          () -> store.document(8L, versions.getFirst().id()));
+
+      assertEquals(2, runs.begin("test", msg.getRunId()));
+      assertThrows(IllegalStateException.class, AnalysisRuns::guard);
+      runs.finish(msg.getRunId());
+      assertTrue(runs.active("test"));
+    } finally {
+      AnalysisRuns.clearClaim();
+    }
     runs.finish(msg.getRunId());
     String old = msg.getRunId();
     runs.create("test", msg, () -> {}, null);
@@ -170,6 +239,27 @@ class InfrastructureSmokeTest {
         "ALTER TABLE failed_analysis_tasks MODIFY mode VARCHAR(32) NOT NULL DEFAULT 'OTHER'");
     try (var connection = ds.getConnection()) {
       assertThrows(IllegalStateException.class, () -> LegacySchemaPreflight.prepare(connection));
+    }
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named = "VIDMIND_REDIS_IT_PORT", matches = "[0-9]+")
+  void atomicTokenBucketsNeverChargeTheOtherBucketOnRejection() {
+    var factory =
+        new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory(
+            "127.0.0.1", Integer.parseInt(System.getenv("VIDMIND_REDIS_IT_PORT")));
+    factory.afterPropertiesSet();
+    try {
+      var redis = new org.springframework.data.redis.core.StringRedisTemplate(factory);
+      var prefix = "test:{" + java.util.UUID.randomUUID() + "}:";
+      var keys = List.of(prefix + "user", prefix + "global");
+      assertTrue(TokenBuckets.take(redis, keys, "1", "2"));
+      assertFalse(TokenBuckets.take(redis, keys, "1", "2"));
+      assertTrue(TokenBuckets.take(redis, List.of(prefix + "other", prefix + "global"), "1", "2"));
+      assertFalse(TokenBuckets.take(redis, List.of(prefix + "third", prefix + "global"), "1", "2"));
+      assertFalse(Boolean.TRUE.equals(redis.hasKey(prefix + "third")));
+    } finally {
+      factory.destroy();
     }
   }
 }

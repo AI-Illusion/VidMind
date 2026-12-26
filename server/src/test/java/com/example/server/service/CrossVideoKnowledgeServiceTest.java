@@ -85,7 +85,7 @@ class CrossVideoKnowledgeServiceTest {
             List.of(
                 new QdrantVectorStore.MultiMediaVectorHit(10L, 0, 300_000L, 0.91),
                 new QdrantVectorStore.MultiMediaVectorHit(20L, 0, 300_000L, 0.88)));
-    when(llm.answerCrossVideo(eq("对比两个视频里的注意力机制公式"), anyString()))
+    when(llm.answerCrossVideo(eq("对比两个视频里的注意力机制公式"), anyString(), any()))
         .thenReturn("综合对比结果：[Attention_EN.mp4 · 01:00] 与 [Transformer_ZH.mp4 · 03:00]。");
 
     var service =
@@ -105,7 +105,7 @@ class CrossVideoKnowledgeServiceTest {
     assertTrue(response.answer().contains("Attention_EN.mp4"));
 
     ArgumentCaptor<String> evidenceCaptor = ArgumentCaptor.forClass(String.class);
-    verify(llm).answerCrossVideo(eq("对比两个视频里的注意力机制公式"), evidenceCaptor.capture());
+    verify(llm).answerCrossVideo(eq("对比两个视频里的注意力机制公式"), evidenceCaptor.capture(), any());
     assertTrue(evidenceCaptor.getValue().contains("Attention_EN.mp4 | 01:00-02:00"));
     assertTrue(evidenceCaptor.getValue().contains("Transformer_ZH.mp4 | 03:00-04:00"));
   }

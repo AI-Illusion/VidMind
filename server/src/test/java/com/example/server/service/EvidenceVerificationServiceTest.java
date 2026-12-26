@@ -1,10 +1,8 @@
 package com.example.server.service;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.example.server.dto.AgentState;
 import com.example.server.dto.AnalysisResult;
 import com.example.server.dto.VideoContext;
 import java.util.List;
@@ -53,7 +51,6 @@ class EvidenceVerificationServiceTest {
         new AnalysisResult.Evidence(125_000, "OCR", "根节点、左子树、右子树", "前序遍历顺序");
 
     assertTrue(service.supported(context, evidence));
-    assertTrue(service.supportsClaim(context, "前序遍历顺序", evidence));
   }
 
   @Test
@@ -65,42 +62,7 @@ class EvidenceVerificationServiceTest {
   }
 
   @Test
-  void matchesChineseSpokenNumeralsWithArabicClaimNumeralsWhileRejectingRealMismatches() {
-    VideoContext mathContext =
-        new VideoContext(
-            "transformer.mp4",
-            "学习",
-            List.of(
-                new VideoContext.VideoSegment(
-                    240_000,
-                    300_000,
-                    "embedding 矩阵的大小为十五乘五百一十二，十五就是词汇表中词的数量，五百一十二就代表每个 token 被映射到五百一十二维。由于太短填充了两个零，同时把 K 矩阵分成八个头，残差连接求导加上了一。",
-                    List.of(),
-                    List.of())));
-    var matrixEvidence =
-        new AnalysisResult.Evidence(
-            245_000,
-            "ASR",
-            "embedding 矩阵的大小为十五乘五百一十二，十五就是词汇表中词的数量，五百一十二就代表每个 token 被映射到五百一十二维。",
-            "Embedding 矩阵的大小为 15×512，其中 15 是词表数量，512 是每个 token 的维度。");
-    var headEvidence = new AnalysisResult.Evidence(250_000, "ASR", "把 K 矩阵分成八个头", "把 K 矩阵分成 8 个头。");
-    var padEvidence = new AnalysisResult.Evidence(255_000, "ASR", "由于太短填充了两个零", "该短句填充了两个 0。");
-    var wrongHeadEvidence =
-        new AnalysisResult.Evidence(250_000, "ASR", "把 K 矩阵分成八个头", "把 K 矩阵分成 6 个头。");
-    var swappedOrderEvidence =
-        new AnalysisResult.Evidence(
-            245_000, "ASR", "embedding 矩阵的大小为十五乘五百一十二", "Embedding 矩阵的大小为 512×15。");
-
-    assertTrue(service.supportsClaim(mathContext, matrixEvidence.claim(), matrixEvidence));
-    assertTrue(service.supportsClaim(mathContext, headEvidence.claim(), headEvidence));
-    assertTrue(service.supportsClaim(mathContext, padEvidence.claim(), padEvidence));
-    assertFalse(service.supportsClaim(mathContext, wrongHeadEvidence.claim(), wrongHeadEvidence));
-    assertFalse(
-        service.supportsClaim(mathContext, swappedOrderEvidence.claim(), swappedOrderEvidence));
-  }
-
-  @Test
-  void supportsContiguousBoundaryQuotesEllipsisAndNormalizedClaimChecks() {
+  void supportsContiguousBoundaryQuotesAndEllipsis() {
     VideoContext multi =
         new VideoContext(
             "lecture.mp4",
@@ -129,25 +91,5 @@ class EvidenceVerificationServiceTest {
     assertTrue(service.supported(multi, ellipsisOk));
     assertFalse(service.supported(multi, ellipsisReversed));
     assertFalse(service.supported(multi, ellipsisFabricated));
-
-    // 3. Normalized claimChecks match despite punctuation/spacing variance
-    String claim = "残差连接将输入直接加到输出上，缓解梯度消失。";
-    var evidence =
-        new AnalysisResult.Evidence(780_000, "ASR", "通过残差连接把输入直接加到输出上……用来缓解梯度消失问题", claim);
-    var result =
-        new AnalysisResult("title", List.of(claim), List.of(evidence), List.of(), List.of());
-    var critique =
-        new AgentState.CriticResult(
-            true,
-            List.of(),
-            List.of(),
-            List.of(),
-            List.of(),
-            List.of(
-                new AgentState.ClaimCheck(
-                    "残差连接将输入直接加到输出上, 缓解梯度消失", 780_000L, "ENTAILED", "引文完整支撑")));
-    assertEquals(
-        EvidenceVerificationService.Verdict.MODEL_REVIEWED,
-        service.assess(multi, claim, result, critique));
   }
 }

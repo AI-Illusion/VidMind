@@ -21,12 +21,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-/** 将长视频整理成可持久化、可检索的五分钟知识块。 */
+/** 将长视频整理成可持久化、可检索的主题知识块。 */
 @Service
 public class VideoChunkingService {
 
   private static final Logger log = LoggerFactory.getLogger(VideoChunkingService.class);
-  private static final long CHUNK_MS = 5 * 60 * 1000L;
+  private static final long MAX_SPAN_MS = 8 * 60 * 1000L;
   private static final int DEFAULT_CONCURRENCY = 4;
 
   private final DeepSeekUtils deepSeekUtils;
@@ -62,15 +62,24 @@ public class VideoChunkingService {
     if (orderedSegments.isEmpty()) return List.of();
 
     List<ChunkWindow> windows = new ArrayList<>();
-    int cursor = 0;
-    while (cursor < orderedSegments.size()) {
-      long start = orderedSegments.get(cursor).startMs() / CHUNK_MS * CHUNK_MS;
-      long end = start + CHUNK_MS;
-      int first = cursor;
-      while (cursor < orderedSegments.size() && orderedSegments.get(cursor).startMs() < end) {
-        cursor++;
-      }
-      windows.add(new ChunkWindow(start, end, List.copyOf(orderedSegments.subList(first, cursor))));
+    int first = 0;
+    for (int i = 1; i <= orderedSegments.size(); i++) {
+      var previous = orderedSegments.get(i - 1);
+      boolean last = i == orderedSegments.size();
+      var next = last ? null : orderedSegments.get(i);
+      long duration = previous.endMs() - orderedSegments.get(first).startMs();
+      boolean gap = !last && next.startMs() - previous.endMs() > 15000;
+      if (!last
+          && !gap
+          && next.endMs() - orderedSegments.get(first).startMs() <= MAX_SPAN_MS
+          && (duration < 120000 || !topicChange(previous, next))) continue;
+      // A boundary segment is shared only across continuous speech; citations use original times.
+      windows.add(
+          new ChunkWindow(
+              orderedSegments.get(first).startMs(),
+              previous.endMs(),
+              List.copyOf(orderedSegments.subList(first, i))));
+      first = (!gap && i - first >= 3) ? i - 1 : i;
     }
 
     long started = System.nanoTime();
@@ -85,6 +94,28 @@ public class VideoChunkingService {
         effectiveConcurrency,
         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
     return chunks;
+  }
+
+  private static boolean topicChange(VideoContext.VideoSegment a, VideoContext.VideoSegment b) {
+    var left = terms(a);
+    var right = terms(b);
+    if (left.isEmpty() || right.isEmpty()) return false;
+    int size = Math.min(left.size(), right.size());
+    left.retainAll(right);
+    double overlap = (double) left.size() / size;
+    boolean pause = a.transcript().matches("(?s).*[。！？.!?]$") || b.startMs() - a.endMs() > 1200;
+    boolean scene = !b.evidenceFrames().isEmpty() && !a.ocrTexts().equals(b.ocrTexts());
+    return overlap < 0.08 && (pause || scene) || overlap < 0.20 && pause && scene;
+  }
+
+  private static java.util.Set<String> terms(VideoContext.VideoSegment s) {
+    String text =
+        (s.transcript() + String.join("", s.ocrTexts()))
+            .toLowerCase(java.util.Locale.ROOT)
+            .replaceAll("[^\\p{L}\\p{N}]", "");
+    var grams = new java.util.HashSet<String>();
+    for (int i = 1; i < text.length(); i++) grams.add(text.substring(i - 1, i + 1));
+    return grams;
   }
 
   private List<VideoChunk> buildConcurrently(List<ChunkWindow> windows, int effectiveConcurrency) {

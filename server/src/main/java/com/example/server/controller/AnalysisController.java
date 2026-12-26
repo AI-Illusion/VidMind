@@ -134,16 +134,25 @@ public class AnalysisController {
       @RequestParam Long id,
       @RequestParam(defaultValue = "理解视频核心内容并生成结构化分析报告") String goal,
       @RequestParam(required = false) String mode,
+      @RequestParam(required = false) String requestId,
       @RequestAttribute(AuthService.REQUEST_USER_ID) Long userId) {
     String normalizedGoal = normalizeText(goal, "分析目标");
     AnalysisMode analysisMode = AnalysisMode.fromRequest(mode);
     MediaFile mediaFile = mediaService.requireOwnedMetadata(id, userId);
+    String receipt = dispatchService.lookup(mediaFile, normalizedGoal, analysisMode, requestId);
+    if (receipt != null) return ResponseEntity.ok().header("X-Run-Id", receipt).body(Result.ok());
     if (checkpointService.loadResult(id, normalizedGoal, analysisMode) != null) {
       // 已有可复用结果，是“已完成”而非“已受理”，用 200 与异步受理区分开。
       return ResponseEntity.ok(Result.ok());
     }
-    return submissionResponse(
-        dispatchService.submit(mediaFile, normalizedGoal, null, analysisMode));
+    var result = dispatchService.submit(mediaFile, normalizedGoal, null, analysisMode, requestId);
+    if (requestId != null
+        && (result == AnalysisDispatchService.SubmissionResult.ACCEPTED
+            || result == AnalysisDispatchService.SubmissionResult.DUPLICATE)) {
+      String run = dispatchService.lookup(mediaFile, normalizedGoal, analysisMode, requestId);
+      if (run != null) return ResponseEntity.accepted().header("X-Run-Id", run).body(Result.ok());
+    }
+    return submissionResponse(result);
   }
 
   public record Question(Long id, String question, String goal, String mode) {}
@@ -255,6 +264,44 @@ public class AnalysisController {
     return Result.ok(checkpointService.loadFeedback(id));
   }
 
+  public record Chapter(String id, String heading) {}
+
+  public record Documents(List<AgentCheckpointService.Version> versions, List<Chapter> chapters) {}
+
+  @GetMapping("/documents")
+  public Result<Documents> documents(
+      @RequestParam Long id,
+      @RequestParam String goal,
+      @RequestParam(required = false) String mode,
+      @RequestAttribute(AuthService.REQUEST_USER_ID) Long user) {
+    mediaService.requireOwnedMetadata(id, user);
+    var resolved = AnalysisMode.fromRequest(mode);
+    var query = normalizeText(goal, "分析目标");
+    var book = checkpointService.notebook(id, query, resolved);
+    return Result.ok(
+        new Documents(
+            checkpointService.versions(id, query, resolved),
+            book == null
+                ? List.of()
+                : book.blocks().stream().map(b -> new Chapter(b.id(), b.heading())).toList()));
+  }
+
+  @GetMapping("/documents/history")
+  public Result<List<AgentCheckpointService.HistoryEntry>> history(
+      @RequestParam Long id, @RequestAttribute(AuthService.REQUEST_USER_ID) Long user) {
+    mediaService.requireOwnedMetadata(id, user);
+    return Result.ok(checkpointService.history(id));
+  }
+
+  @GetMapping("/documents/{version}")
+  public Result<String> document(
+      @RequestParam Long id,
+      @org.springframework.web.bind.annotation.PathVariable long version,
+      @RequestAttribute(AuthService.REQUEST_USER_ID) Long user) {
+    mediaService.requireOwnedMetadata(id, user);
+    return Result.ok(statusService.render(id, checkpointService.document(id, version)));
+  }
+
   @GetMapping("/agent-plan")
   public Result<AgentState.AgentPlan> agentPlan(
       @RequestParam Long id,
@@ -280,6 +327,7 @@ public class AnalysisController {
 
   @GetMapping(value = "/analysis-events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
   public SseEmitter analysisEvents(
+      @RequestParam(defaultValue = "0") long after,
       @RequestParam Long id,
       @RequestParam String goal,
       @RequestParam(required = false) String mode,
@@ -292,7 +340,8 @@ public class AnalysisController {
         TaskEventService.ANALYSIS,
         normalizedGoal,
         analysisMode,
-        () -> statusService.snapshot(id, normalizedGoal, analysisMode));
+        () -> statusService.snapshot(id, normalizedGoal, analysisMode),
+        after);
   }
 
   @GetMapping("/agent-evaluation")

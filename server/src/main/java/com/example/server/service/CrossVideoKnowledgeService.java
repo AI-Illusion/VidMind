@@ -20,7 +20,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -77,12 +76,22 @@ public class CrossVideoKnowledgeService {
     long started = System.nanoTime();
     try (var budget = AgentExecutionBudget.open(INTERACTIVE_BUDGET_MS)) {
       RetrievalOutcome retrieval = retrieve(userId, question, requestedMediaIds);
+      var combined = new java.util.LinkedHashSet<>(retrieval.hits());
       String answer;
       if (retrieval.hits().isEmpty()) {
         answer = "在当前所选视频知识库中未检索到与该问题直接相关的语音或画面证据，请尝试更换关键词或选择更多已解析视频。";
       } else {
         String formattedEvidence = formatEvidence(retrieval.hits());
-        answer = deepSeekUtils.answerCrossVideo(question, formattedEvidence);
+        var scope = List.copyOf(requestedMediaIds == null ? List.<Long>of() : requestedMediaIds);
+        answer =
+            deepSeekUtils.answerCrossVideo(
+                question,
+                formattedEvidence,
+                query -> {
+                  var extra = retrieve(userId, query, scope).hits();
+                  combined.addAll(extra);
+                  return extra.isEmpty() ? "未找到补充证据" : formatEvidence(extra);
+                });
       }
       long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
       log.info(
@@ -91,11 +100,11 @@ public class CrossVideoKnowledgeService {
           retrieval.searchedVideos(),
           retrieval.indexedVideos(),
           retrieval.qdrantHits(),
-          retrieval.hits().size(),
+          combined.size(),
           durationMs);
       return new KnowledgeAskResponse(
           answer,
-          retrieval.hits(),
+          List.copyOf(combined),
           retrieval.searchedVideos(),
           retrieval.indexedVideos(),
           retrieval.qdrantHits(),
@@ -134,14 +143,23 @@ public class CrossVideoKnowledgeService {
     List<Long> indexedIds = List.copyOf(indexed.keySet());
     Map<String, Double> qdrantScores = queryQdrantAcrossMedia(indexedIds, queryEmbedding);
 
+    record Candidate(MediaFile media, VideoChunk chunk) {}
+    var pool =
+        indexed.values().stream()
+            .flatMap(v -> v.chunks().stream().map(c -> new Candidate(v.media(), c)))
+            .toList();
+    var scores =
+        HybridRanking.rank(
+            pool,
+            Candidate::chunk,
+            c ->
+                qdrantScores.getOrDefault(
+                    chunkKey(c.media().getId(), c.chunk().startMs(), c.chunk().endMs()),
+                    cosine(queryEmbedding, c.chunk().embedding())),
+            intent);
     List<ScoredVideoChunk> allScoredChunks = new ArrayList<>();
-    for (IndexedVideo video : indexed.values()) {
-      for (VideoChunk chunk : video.chunks()) {
-        double score =
-            scoreChunk(video.media().getId(), intent, queryEmbedding, qdrantScores, chunk);
-        allScoredChunks.add(new ScoredVideoChunk(video.media(), chunk, score));
-      }
-    }
+    for (var c : pool)
+      allScoredChunks.add(new ScoredVideoChunk(c.media(), c.chunk(), scores.getOrDefault(c, 0.0)));
     allScoredChunks.sort(Comparator.comparingDouble(ScoredVideoChunk::score).reversed());
 
     List<ScoredVideoChunk> topChunks =
@@ -249,20 +267,6 @@ public class CrossVideoKnowledgeService {
     return selected;
   }
 
-  private double scoreChunk(
-      Long mediaId,
-      VideoRetrievalIntent intent,
-      List<Double> queryEmbedding,
-      Map<String, Double> qdrantScores,
-      VideoChunk chunk) {
-    Double remoteScore = qdrantScores.get(chunkKey(mediaId, chunk.startTime(), chunk.endTime()));
-    double semanticScore =
-        remoteScore == null ? cosine(queryEmbedding, chunk.embedding()) : remoteScore;
-    return semanticScore * 0.60
-        + termScore(intent.keywords(), searchableText(chunk)) * 0.25
-        + termScore(intent.visualKeywords(), visualText(chunk)) * 0.15;
-  }
-
   private ScoredCrossSegment scoreSegment(
       MediaFile media,
       double chunkScore,
@@ -349,22 +353,6 @@ public class CrossVideoKnowledgeService {
       log.warn("cross_video_embedding_fallback", e);
       return List.of();
     }
-  }
-
-  private String searchableText(VideoChunk chunk) {
-    return String.join(
-        " ",
-        chunk.segmentSummary(),
-        String.join(" ", chunk.keywords()),
-        chunk.rawSegments().stream()
-            .map(s -> s.transcript() + " " + String.join(" ", s.ocrTexts()))
-            .collect(Collectors.joining(" ")));
-  }
-
-  private String visualText(VideoChunk chunk) {
-    return chunk.rawSegments().stream()
-        .flatMap(segment -> normalizedOcrTexts(segment).stream())
-        .collect(Collectors.joining(" "));
   }
 
   private List<String> normalizedOcrTexts(VideoContext.VideoSegment segment) {

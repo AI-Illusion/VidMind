@@ -73,6 +73,7 @@ public class AgentCheckpointRepository {
       TaskStage stage,
       Object value) {
     try {
+      com.example.server.service.AnalysisRuns.guard();
       String payload = objectMapper.writeValueAsString(value);
       // 数据库是恢复真源，缓存失效只影响速度，不影响用户继续任务。
       checkpointMapper.upsert(mediaId, checkpointName, stage.name(), payload);
@@ -92,6 +93,7 @@ public class AgentCheckpointRepository {
       TaskStage stage,
       Object value) {
     try {
+      com.example.server.service.AnalysisRuns.guard();
       String payload = objectMapper.writeValueAsString(value);
       checkpointMapper.upsert(mediaId, checkpointName, stage.name(), payload);
       afterCommit(() -> cacheField(redisKey, field, payload, stage.name()));
@@ -100,7 +102,9 @@ public class AgentCheckpointRepository {
     }
   }
 
+  @Transactional
   public void writeStage(Long mediaId, String checkpointName, String redisKey, TaskStage stage) {
+    com.example.server.service.AnalysisRuns.guard();
     checkpointMapper.upsert(mediaId, checkpointName, stage.name(), null);
     afterCommit(() -> cacheStage(redisKey, stage.name()));
   }
@@ -111,6 +115,7 @@ public class AgentCheckpointRepository {
 
   @Transactional
   public void delete(Long mediaId, String checkpointName, String redisKey) {
+    com.example.server.service.AnalysisRuns.guard();
     checkpointMapper.delete(mediaId, checkpointName);
     afterCommit(
         () -> {

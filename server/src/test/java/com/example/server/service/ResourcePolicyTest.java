@@ -104,7 +104,9 @@ class ResourcePolicyTest {
                 new com.example.server.dto.VideoContext.VideoSegment(
                     0, 1000, "fixture", null, null)));
     var exhausted =
-        assertThrows(AgentLoopService.BudgetExceededException.class, () -> model.plan(context));
+        assertThrows(
+            AgentLoopService.BudgetExceededException.class,
+            () -> model.decide("instruction", context.toString(), java.util.List.of()));
     verifyNoInteractions(executor);
     var loop = new AgentLoopService(model, null, null, telemetry, null, null, 1, 10000, 1, 0);
     assertSame(

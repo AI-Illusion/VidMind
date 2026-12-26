@@ -19,7 +19,8 @@ public record AgentFeedback(
         List<@Size(max = 500, message = "每条修正任务不能超过 500 字") String> correctedTasks,
     @PositiveOrZero(message = "证据时间戳不能为负数") Long evidenceTimestamp,
     Boolean evidenceAccepted,
-    Instant createdAt) {
+    Instant createdAt,
+    @Size(max = 48) String sectionId) {
   public AgentFeedback normalized() {
     return normalized(AnalysisMode.fromNullable(mode));
   }
@@ -41,6 +42,7 @@ public record AgentFeedback(
                 .toList(),
         evidenceTimestamp,
         evidenceAccepted,
-        createdAt == null ? Instant.now() : createdAt);
+        createdAt == null ? Instant.now() : createdAt,
+        sectionId);
   }
 }

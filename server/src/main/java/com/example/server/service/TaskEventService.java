@@ -89,6 +89,16 @@ public class TaskEventService implements MessageListener {
   /** Register before querying state so completion during the query cannot fall into a gap. */
   public SseEmitter subscribe(
       Long mediaId, String type, String goal, AnalysisMode mode, Supplier<TaskEvent> initialEvent) {
+    return subscribe(mediaId, type, goal, mode, initialEvent, 0);
+  }
+
+  public SseEmitter subscribe(
+      Long mediaId,
+      String type,
+      String goal,
+      AnalysisMode mode,
+      Supplier<TaskEvent> initialEvent,
+      long after) {
     String key = key(mediaId, type, goal, mode);
     SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
     Subscription subscription = new Subscription(emitter);
@@ -108,6 +118,9 @@ public class TaskEventService implements MessageListener {
     try {
       long seq = nextSequence(key);
       String run = runId(mediaId, type, goal, mode);
+      if (after > 0 && run != null && seq > after) {
+        for (var event : replay(key, run, after, seq)) send(key, subscription, event, true);
+      }
       send(key, subscription, initialEvent.get().versioned(run, seq), true);
     } catch (RuntimeException error) {
       remove(key, subscription);
@@ -137,7 +150,36 @@ public class TaskEventService implements MessageListener {
 
   private final String instance = java.util.UUID.randomUUID().toString();
 
+  java.util.List<TaskEvent> replay(String key, String run, long after, long before) {
+    var events = new java.util.ArrayList<TaskEvent>();
+    try {
+      var entries = redisTemplate.opsForList().range("task-event:recent:" + key, 0, 63);
+      if (entries != null)
+        for (String raw : entries) {
+          var event = objectMapper.readValue(raw, TaskEvent.class);
+          if (run.equals(event.runId())
+              && event.sequence() > after
+              && event.sequence() < before
+              && !event.terminal()) events.add(event);
+        }
+    } catch (Exception ex) {
+      log.debug("event_replay_unavailable", ex);
+    }
+    events.sort(java.util.Comparator.comparingLong(TaskEvent::sequence));
+    return events;
+  }
+
   private void publish(String key, TaskEvent event) {
+    if (event.runId() != null && event.sequence() > 0 && !event.terminal()) {
+      try {
+        String recent = "task-event:recent:" + key;
+        redisTemplate.opsForList().leftPush(recent, objectMapper.writeValueAsString(event));
+        redisTemplate.opsForList().trim(recent, 0, 63);
+        redisTemplate.expire(recent, java.time.Duration.ofHours(2));
+      } catch (Exception ex) {
+        log.debug("event_replay_write_failed", ex);
+      }
+    }
     publishLocal(key, event);
     try {
       String payload =

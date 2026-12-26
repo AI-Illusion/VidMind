@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 
 class VideoChunkingServiceTest {
   @Test
-  void preservesSortedWindowBoundariesAndSkipsEmptyWindows() {
+  void joinsContinuousSpeechAcrossFiveMinutesAndSplitsLongPauses() {
     DeepSeekUtils model = mock(DeepSeekUtils.class);
     EmbeddingUtils embeddings = mock(EmbeddingUtils.class);
     when(model.summarizeChunk(anyList()))
@@ -31,12 +31,12 @@ class VideoChunkingServiceTest {
         service.build(Arrays.asList(distant, boundary, null, beforeBoundary, first));
 
     assertEquals(
-        List.of(0L, 300_000L, 31_536_000_000L),
+        List.of(0L, 299_999L, 31_536_000_000L),
         chunks.stream().map(VideoChunk::startTime).toList());
-    assertEquals(List.of(first, beforeBoundary), chunks.get(0).rawSegments());
-    assertEquals(List.of(boundary), chunks.get(1).rawSegments());
+    assertEquals(List.of(first), chunks.get(0).rawSegments());
+    assertEquals(List.of(beforeBoundary, boundary), chunks.get(1).rawSegments());
     assertEquals(List.of(distant), chunks.get(2).rawSegments());
-    assertEquals(31_536_300_000L, chunks.get(2).endTime());
+    assertEquals(31_536_000_001L, chunks.get(2).endTime());
     verify(model, times(3)).summarizeChunk(anyList());
     verify(embeddings, times(3)).embed("summary\nterm");
     assertTrue(service.build(Arrays.asList((VideoSegment) null)).isEmpty());
@@ -59,5 +59,30 @@ class VideoChunkingServiceTest {
 
   private VideoSegment segment(long start) {
     return new VideoSegment(start, start + 1, "text", List.of(), List.of());
+  }
+
+  @Test
+  void topicChangeKeepsSharedBoundaryAndOriginalTimestamps() {
+    var model = mock(DeepSeekUtils.class);
+    when(model.summarizeChunk(anyList()))
+        .thenReturn(new VideoChunk.ChunkSummary("summary", List.of()));
+    var service =
+        new VideoChunkingService(model, mock(EmbeddingUtils.class), mock(AgentTelemetry.class));
+    var segments =
+        java.util.stream.IntStream.range(0, 8)
+            .mapToObj(
+                i ->
+                    new VideoSegment(
+                        i * 60000L,
+                        (i + 1) * 60000L,
+                        i < 6 ? "虚拟线程如何调度。" : "分片上传与断点续传。",
+                        null,
+                        null))
+            .toList();
+    var chunks = service.build(segments);
+    assertEquals(2, chunks.size());
+    assertEquals(360000, chunks.getFirst().endMs());
+    assertEquals(300000, chunks.getLast().startMs());
+    assertSame(segments.get(5), chunks.getLast().rawSegments().getFirst());
   }
 }
