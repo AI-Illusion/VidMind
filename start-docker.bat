@@ -7,7 +7,7 @@ if errorlevel 1 (
   goto fail
 )
 docker compose up -d --no-recreate --wait --wait-timeout 240 || goto fail
-curl.exe -fsS --retry 5 --retry-delay 2 http://127.0.0.1:5173/health || goto fail
+curl.exe -fsS --retry 5 --retry-delay 2 http://127.0.0.1:5173/ready || goto fail
 start "" "http://localhost:5173/"
 exit /b 0
 :fail

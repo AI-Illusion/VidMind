@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>长视频多模态分析与跨视频知识库（Video Agent）平台</strong><br>
-  支持大文件断点续传与在线视频链接导入、Java 21 虚拟线程并发解析、图文精讲学习笔记生成、证据核验与跨视频 RAG 问答。
+  支持大文件断点续传与在线视频链接导入、Java 21 虚拟线程并发多模态解析、自主工具调用图文笔记生成、章节定向修订与跨视频 RAG 问答。
 </p>
 
 <p align="center">
@@ -16,32 +16,35 @@
 
 ---
 
-## 核心亮点
+## 核心功能
 
-### 1. Java 21 虚拟线程受控并发提速
-- 针对长视频多模态预处理耗时瓶颈，使用 `Executors.newVirtualThreadPerTaskExecutor()` + `Semaphore` 受控并发，并行处理 **ASR 60s 音频切片**、**云端视觉 OCR（`qwen-vl-ocr`）+ MinIO 上传** 以及 **5 分钟分段摘要 + 1024 维向量化**。
-- 视觉抽帧先做低成本 dHash 感知哈希前置去重再分发云端 OCR；本地 Tesseract 模式自动降级串行避免 CPU 争抢。
-- 显式封装任务超时预算（`AgentExecutionBudget`）、指标链路（`AgentTelemetry`）与 W3C MDC（`TraceScope`）跨虚拟线程透传，杜绝 `ThreadLocal` 丢失导致的超时失效或日志断链。
+### 1. 视频接入、断点续传与资源去重
+- **大文件分片上传**：支持 5 MiB 并发分片上传、指数退避重试与断点续传；MySQL 持久化分片摘要与完成状态，Redis 缓存上传元信息，Redisson 读写锁隔离分片写入与合并操作。
+- **内容校验与物理去重**：分别校验分片清单指纹与整文件 SHA-256 摘要，相同视频内容通过资产引用计数复用物理存储对象，删除记录时保障引用安全。
+- **在线链接导入**：支持通过 `yt-dlp` 导入在线视频链接，任务状态持久化在 MySQL，支持超时接管与失败自动重试（最多 3 次）。
+- **媒体预览与导出**：提供基于 MinIO 预签名链接的原视频播放、全量语音转写提取以及 MP3 音频流式转码下载。
 
-### 2. 跨视频知识库问答（Multi-Video RAG）
-- 基于 Qdrant（`text-embedding-v4` 1024 维 Cosine）实现多视频联合语义检索（`mediaId match.any`），融合**语义向量 + 文本关键词 + 画面 OCR** 三路打分与单视频结果多样性上限。
-- 严格先按登录用户校验 `mediaIds` 归属（越权返回 HTTP 403）再访问向量库与模型；Qdrant 故障时自动降级本地余弦检索。
-- 前端支持自由勾选多视频范围提问，输出带 `[视频名 · MM:SS]` 溯源引用的 Markdown / KaTeX 回答，点击证据卡片直接切换并跳转到对应视频播放时间戳。
+### 2. Java 21 虚拟线程并发多模态解析
+- **受控并发预处理**：使用 `Executors.newVirtualThreadPerTaskExecutor()` 与 `Semaphore` 控制并发度，并行完成 **60s 切片语音转写（`qwen3-asr-flash`）**、**画面抽帧与 OCR（`qwen-vl-ocr` / 本地 Tesseract）** 以及 **主题摘要与 1024 维向量化**。
+- **视觉去重与降级**：抽帧阶段先通过 dHash 感知哈希过滤高度重复画面，再分发云端 OCR；本地 Tesseract 模式下自动串行执行以控制 CPU 占用。
+- **动态语义分段**：结合语音停顿、相邻文本重合度与画面变化动态划分主题分块，保留相邻上下文重叠，不以固定时长硬切分知识点。
+- **上下文透传**：显式封装超时预算（`AgentExecutionBudget`）、执行遥测（`AgentTelemetry`）与 W3C MDC 链路追踪（`TraceScope`），跨虚拟线程完整透传。
 
-### 3. 多模态融合与图文精讲学习笔记
-- 异构模型协同：`qwen3-asr-flash`（语音转写）+ `qwen-vl-ocr` / 本地 Tesseract（板书与 PPT 文字提取）+ `DeepSeek` 推理模型（规划、生成与核验）。
-- 支持动态预签名关键帧插图（`[[frame:MM:SS|说明]]` 实时解析为可点击跳转的原片画面卡片）与安全 KaTeX 数学公式渲染。
-- 前端与扩展采用精简双模式直达：**「图文精讲」（默认，按视频内容类型自适应学习讲义或影视/纪录片精讲并自动隐藏空段落）** 与 **「极速概览」（高密度重点、时间线与待办）**，支持留空直提交、动态快捷方向胶囊，并保留后端多模式注册表与路由兼容接口。
+### 3. 自主工具调用 Video Agent 与文稿工作台
+- **有界自主工具循环**：主模型围绕用户目标自主选择下一步行动，内置 12 项工具，覆盖全片目录浏览（`getVideoOverview`）、证据检索（`searchEvidence`）、时间轴精读（`readTimeline`）、单帧与短片画面回看（`inspectFrame` / `inspectClip`）、双路并行子问题调研（`delegateResearch`）、保存发现（`saveFinding`）、按知识点撰稿（`writeSection`）、章节阅读（`readSection`）、独立语义审阅（`reviewSection`）、局部重写（`reviseSection`）与成稿发布（`finish`）。
+- **结构化图文笔记与双模式**：提供 **「图文精讲」**（按视频内容类型自适应学习讲义或影视/纪录片精讲）与 **「极速概览」**（高密度重点、关键时间线与待办）两种模式，支持留空直提交、快捷方向胶囊、动态预签名关键帧插图（`[[frame:MM:SS|说明]]`）与 KaTeX 数学公式渲染。
+- **文稿历史与定向修订**：每步持久化工作记忆与章节 Checkpoint；支持查看并导出最近 30 份历史文稿，支持针对**全文或指定单个章节**提交 1～5 条修订要求重新执行，不误改无关章节。
+- **互动溯源与执行预算**：支持单视频证据检索与原文展开、点击时间戳跳转原片画面、基于视频内容的多轮追问与用户反馈评分；通过最大决策次数、时长、Token 与费用预算共同约束执行边界。
 
-### 4. 文档优先 Planner-Executor-Critic 闭环核验
-- **目录规划（Planner）**：直接基于全片 5 分钟分层目录判定视频题材（`TUTORIAL / NARRATIVE / CONVERSATION / PRACTICAL`）与分析范围，按真实话题自然切分不定长章节蓝图（带随视频时长动态计算的防失控上限）。
-- **分章并发撰稿（Executor）**：按章节精准加载 60 秒原始证据，通过 Java 21 虚拟线程并发流式生成图文正文与同源事实锚点；正文底部按题材按需附高频易错点与自测题，时间线与原始证据清单统一沉底折叠。
-- **三级风险漏斗与局部修补（Critic）**：第 1 级 Java 确定性规则 0 Token 扫描正文时间戳/关键帧自愈与高危数字句硬校（安全章节毫秒直通）；第 2 级仅对高危疑似句自动补捞上下文并单次 Verify-and-Patch 原地修补错句，不推翻整章重写；完整保留 108 组反事实用例与中文口语数字/跨边界防御防回归。
+### 4. 多路混合检索与跨视频知识库问答（Multi-Video RAG）
+- **三路混合排序**：基于 Qdrant（`text-embedding-v4` 1024 维 Cosine）实现多视频联合语义检索（`mediaId match.any`），结合 **Dense 向量 + BM25 文本检索 + 画面 OCR** 三路 RRF 融合排序与单视频结果多样性上限。
+- **多轮补证与故障降级**：问答过程支持按需补充检索跨视频证据；当 Qdrant 不可用时自动降级至本地余弦相似度检索。
+- **多租户权限隔离**：所有检索、问答与工具调用严格校验登录用户对目标 `mediaIds` 的归属（越权返回 HTTP 403），回答附带 `[视频名 · MM:SS]` 溯源卡片，点击可一键切换并跳转到对应视频时间点。
 
-### 5. 异步可靠性与成本护栏
-- **大文件上传**：5 MB 分片上传 + Redis 分片状态记录 + MinIO 对象合并，支持弱网断点续传；同时支持 `yt-dlp` 在线视频链接解析。
-- **异步解耦与幂等**：RocketMQ 异步消费长耗时分析任务，结合 Redisson 内容级分布式锁（MD5 复用）与 MySQL/Redis 双层 Checkpoint 实现去重、异常续跑与死信兜底。
-- **限流与容错**：Redis 令牌桶限制 AI 请求频次，指数退避重试兜底第三方接口抖动，SSE 实时推送执行阶段。
+### 5. 高可靠异步调度、幂等治理与限流
+- **异步消息与执行隔离**：分析任务通过 MySQL 待投递表与 RocketMQ 异步解耦执行，消费重试采用执行序号防并发覆盖，异常任务支持死信追踪与重放。
+- **分层幂等与三级限流**：提交分析支持客户端 `requestId` 幂等去重（7 天内同参数返回原 `X-Run-Id`，同编号改参数返回 409）；采用 Redis Lua 原子令牌桶实现用户级、全局级与模型调用级独立限流。
+- **实时 SSE 进度与断线回放**：通过 SSE 实时推送 Agent 工具调用步骤与执行阶段，支持断线自动重连并携带 `after` 序号增量回放最近事件，最终状态以持久快照为准。
 
 ---
 
@@ -49,45 +52,21 @@
 
 ```mermaid
 flowchart LR
-    U[Vue 3 工作台 / 浏览器扩展] -->|分片上传 / 链接导入| API[Spring Boot API]
-    API -->|投递任务| MQ[RocketMQ]
+    U[Vue 3 Web 工作台] -->|分片上传 / 链接导入| API[Spring Boot API]
+    API -->|任务持久化 + 投递| MQ[RocketMQ]
     MQ --> W[异步分析 Worker]
     W -->|虚拟线程并发 ASR| ASR[qwen3-asr-flash]
     W -->|dHash 去重 + 虚拟线程 OCR| OCR[qwen-vl-ocr / Tesseract]
     ASR --> CTX[时序多模态 VideoContext]
     OCR --> CTX
-    CTX -->|虚拟线程分块摘要 + 向量化| QD[(Qdrant 1024维向量库)]
-    CTX --> LOOP[Planner -> Executor -> Critic]
-    LOOP <-->|按需检索 / 定向补证| QD
-    LOOP -->|Checkpoint / 结果落库| DB[(MySQL + Redis + MinIO)]
-    U -->|SSE 实时进度 / 图文笔记| API
+    CTX -->|动态语义分段 + 向量化| QD[(Qdrant 1024维向量库)]
+    CTX --> LOOP[有界自主 Agent 工具循环]
+    LOOP <-->|RRF 多路检索 / 画面回看| QD
+    LOOP -->|Checkpoint / 文稿版本落库| DB[(MySQL + Redis + MinIO)]
+    U -->|SSE 工具进度 / 图文精讲 / 定向修订| API
     U -->|跨视频知识库 Multi-Video RAG| KB[CrossVideoKnowledgeService]
-    KB -->|多租户归属校验 + match.any| QD
+    KB -->|归属权限校验 + match.any| QD
 ```
-
----
-
-## 实测基准数据
-
-### 1. 虚拟线程并发提速对比（同视频、无缓存、真实云端 API）
-
-测试样本：10.3 分钟真实英文视频（8 × 60s ASR 分片、31 帧抽帧）与 17.6 分钟真实中文视频（4 × 5min 知识块），`concurrency=1` vs `concurrency=4`：
-
-| 预处理阶段 | 模型 | 串行基线 (`c=1`) | 虚拟线程 (`c=4`) | 提速 / 降幅 |
-| :--- | :--- | ---: | ---: | ---: |
-| ASR 分片转写（8 片） | `qwen3-asr-flash` | 15.10 s | **4.28 s** | **3.53x** (-71.7%) |
-| 云端 OCR（31 帧 → 去重 11 帧 → 20 帧） | `qwen-vl-ocr` | 25.49 s | **7.82 s** | **3.26x** (-69.3%，去重 35.5%) |
-| 分层摘要 + 1024 维向量化（4 块） | `deepseek-flash` + `text-embedding-v4` | 12.05 s | **4.21 s** | **2.86x** (-65.1%) |
-| 预处理总流水线 (`max(ASR,OCR)+Chunk`) | 端到端预处理 | 37.54 s | **12.03 s** | **3.12x** (-68.0%) |
-
-### 2. 跨视频知识库问答实测（3 视频 / 8 个 Qdrant 向量块）
-
-| 测试场景 | 纯检索耗时 | 完整问答耗时 | 验证结果 |
-| :--- | ---: | ---: | :--- |
-| 跨语言中英多视频对比（含 1 个无关主题干扰视频） | 2.67 s | 23.59 s | 同时精准命中中英 2 个目标视频，**0% 干扰污染**，生成对比表并引用双视频时间戳 |
-| 单主题精准召回（Java/Redisson vs 2 个 Transformer 干扰视频） | 1.58 s | 11.72 s | **Top-1 命中率 100%**，引用画面 OCR 并声明证据边界 |
-| 指定 `mediaIds` 子集检索 | 1.85 s | — | 8/8 返回片段 100% 严格限定在目标视频内 |
-| 跨账号越权访问校验 | — | — | 直接返回 HTTP `403`，零向量与模型泄露 |
 
 ---
 
@@ -95,10 +74,10 @@ flowchart LR
 
 | 模块 | 核心技术 |
 | :--- | :--- |
-| 前端 & 扩展 | Vue 3、Vite、SSE、Marked、KaTeX、Chrome MV3 SidePanel |
+| 前端 | Vue 3、Vite、SSE、Marked、KaTeX |
 | 后端服务 | Java 21（虚拟线程）、Spring Boot 3.5.9、Undertow、MyBatis-Plus、Flyway |
 | 中间件与存储 | MySQL 8、Redis 7.4、Redisson、RocketMQ 5.3.4、MinIO、Qdrant |
-| 多模态与 Agent | LangChain4j、DeepSeek、Qwen ASR/OCR/Embedding、FFmpeg、Tesseract、yt-dlp |
+| 多模态与 Agent | LangChain4j、DeepSeek、Qwen ASR / OCR / Embedding、FFmpeg、Tesseract、yt-dlp |
 
 ---
 
@@ -108,47 +87,53 @@ flowchart LR
 VidMind/
 ├── server/              # Spring Boot 后端、Video Agent 与跨视频 RAG
 ├── client/              # Vue 3 Web 工作台
-├── extension/           # Chrome 侧边栏扩展
-├── scripts/             # 本地环境启动与集成测试脚本
-├── ops/                 # Prometheus 监控告警规则
-├── infra/               # MinIO 镜像构建配置
+├── infra/               # 前后端与 MinIO 容器构建及 Nginx 代理配置
 ├── rocketmq/            # RocketMQ Broker 配置
-├── docker-compose.yml   # 中间件编排文件
+├── ops/                 # Prometheus 监控告警规则
+├── scripts/             # 本地环境启动与集成测试脚本
+├── docker-compose.yml   # 全栈容器编排文件
+├── DOCKER.md            # Docker 一键启动与部署说明
 └── .env.example         # 环境变量配置模板
 ```
 
 ---
 
-## 本地快速启动
+## 快速启动
 
-### 前置依赖
-- JDK 21、Node.js 22+、Docker Compose v2
-- `ffmpeg` / `ffprobe`；如需本地兜底 OCR 安装 `tesseract`（含 `chi_sim`、`eng`）；如需在线视频链接解析安装 `yt-dlp`
+### 方式一：Docker 全栈部署（推荐）
 
-### 1. 配置环境变量
+参考 [DOCKER.md](./DOCKER.md)，准备好 `.env` 后即可通过 Docker Compose 或根目录脚本一键构建并启动全套服务，启动完成后访问 `http://localhost:5173`。
+
+### 方式二：本地源码调试
+
+#### 前置依赖
+- JDK 21、Node.js 22.12+、Docker Compose v2
+- `ffmpeg` / `ffprobe`；如需本地 OCR 安装 `tesseract`（含 `chi_sim`、`eng`）；如需在线视频链接导入安装 `yt-dlp`
+
+#### 1. 配置环境变量
 
 ```bash
 cp .env.example .env
 ```
 
-在 `.env` 中填好数据库/Redis/MinIO/Qdrant 密码以及模型 API Key（`.env` 已加入 `.gitignore`，切勿提交至远程仓库）。
+在 `.env` 中填入数据库、Redis、MinIO、Qdrant 凭据以及模型 API Key（`.env` 已在 `.gitignore` 中忽略，切勿提交至远程仓库）。
 
-### 2. 启动基础中间件
+#### 2. 启动基础中间件
 
 ```bash
-docker compose --env-file .env --profile vector up -d
+docker compose --env-file .env up -d mysql redis minio qdrant rmqnamesrv rmqbroker
 ```
 
-### 3. 启动后端服务
+#### 3. 启动后端服务
 
 ```bash
 cd server
 ./mvnw spring-boot:run
 ```
 
-检查服务健康状态：`GET http://localhost:9090/health` 返回 `{"code":0,"message":"success","data":"UP"}`（如自定义了 `SERVER_PORT` 请替换为对应端口）。
+检查服务状态：`GET http://localhost:9090/health` 返回 `UP`，`GET http://localhost:9090/ready` 返回 `READY`（如自定义了 `SERVER_PORT` 请替换为对应端口）。
 
-### 4. 启动前端工作台
+#### 4. 启动前端工作台
 
 ```bash
 cd client
@@ -156,21 +141,18 @@ npm ci
 npm run dev
 ```
 
-访问 `http://localhost:5173`（如需纯前端演示可访问 `http://localhost:5173/?demo`）。
+访问 `http://localhost:5173`。
 
 ---
 
 ## 自动化测试
 
 ```bash
-# 后端全量单测、ArchUnit 架构约束与代码格式检查
+# 后端单测、ArchUnit 架构约束与代码格式检查
 cd server && ./mvnw -B spotless:apply test
 
 # 前端格式检查、单测与生产构建
 cd client && npm run format:check && npm test && npm run build
-
-# 浏览器扩展单测
-cd extension && node --test
 ```
 
 ---

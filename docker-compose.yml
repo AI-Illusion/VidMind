@@ -1,5 +1,6 @@
 services:
   mysql:
+    restart: unless-stopped
     image: mysql:8.0.43@sha256:3e646bcda0d9448ffa3d2024eef04e1bca95528ec19b9e8b76749da9d97d4a10
     ports:
       - "127.0.0.1:3307:3306"
@@ -20,6 +21,7 @@ services:
       start_period: 20s
 
   redis:
+    restart: unless-stopped
     image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
     ports:
       - "127.0.0.1:6379:6379"
@@ -35,6 +37,7 @@ services:
       retries: 20
 
   qdrant:
+    restart: unless-stopped
     image: qdrant/qdrant:v1.18.2@sha256:75eab8c4ba42096724fdcfde8b4de0b5713d529dde32f285a1f86fdcb2c9e50c
     ports:
       - "127.0.0.1:6333:6333"
@@ -44,6 +47,7 @@ services:
       - ./qdrant/data:/qdrant/storage
 
   minio:
+    restart: unless-stopped
     build: ./infra/minio
     ports:
       - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
@@ -61,13 +65,14 @@ services:
       - "127.0.0.1:${ROCKETMQ_NAMESRV_PORT:-9876}:9876"
     environment:
       JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    restart: unless-stopped
     command: sh mqnamesrv
 
   rmqbroker:
     image: apache/rocketmq:5.3.4@sha256:d57ee4ebbd9d7bb6e185775bde41c128e98f185b25bf0b05c77d4e6c010572b8
     ports:
-      - "127.0.0.1:10911:10911"
-      - "127.0.0.1:10909:10909"
+      - "127.0.0.1:20911:20911"
+      - "127.0.0.1:20909:20909"
     environment:
       NAMESRV_ADDR: rmqnamesrv:9876
       BROKER_ID: 0
@@ -77,7 +82,14 @@ services:
       - ./rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
       - rocketmq-store:/home/rocketmq/store
       - rocketmq-logs:/home/rocketmq/logs
+    restart: unless-stopped
     command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/20911"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
     depends_on:
       - rmqnamesrv
 
@@ -90,7 +102,7 @@ services:
       mysql: {condition: service_healthy}
       redis: {condition: service_healthy}
       minio: {condition: service_started}
-      rmqbroker: {condition: service_started}
+      rmqbroker: {condition: service_healthy}
       qdrant: {condition: service_started}
     ports:
       - "127.0.0.1:${SERVER_PORT:-9090}:9090"
@@ -104,6 +116,7 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-video_chunks_v3}
       ROCKETMQ_NAME_SERVER: rmqnamesrv:9876
       YTDLP_PATH: /opt/tools/bin/yt-dlp
       YTDLP_COOKIES: ""
@@ -113,7 +126,7 @@ services:
       TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
       TZ: Asia/Shanghai
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/health | grep -q UP"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/ready | grep -q READY"]
       interval: 5s
       timeout: 4s
       retries: 12
