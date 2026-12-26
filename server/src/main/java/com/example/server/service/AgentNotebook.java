@@ -43,6 +43,8 @@ public record AgentNotebook(
     return new AgentNotebook(next, notes, recent, steps, target);
   }
 
+  private static final int MAX_RECENT_OBSERVATIONS = 6;
+
   AgentNotebook observe(String message, boolean save) {
     var notes = new ArrayList<>(findings);
     if (save && !notes.contains(message)) notes.add(message);
@@ -51,7 +53,7 @@ public record AgentNotebook(
     return new AgentNotebook(
         blocks,
         notes,
-        history.subList(Math.max(0, history.size() - 3), history.size()),
+        history.subList(Math.max(0, history.size() - MAX_RECENT_OBSERVATIONS), history.size()),
         steps + 1,
         target);
   }

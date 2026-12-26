@@ -80,6 +80,12 @@ public class LongVideoContextService {
     return retrievalService.search(mediaId, context.userGoal(), chunks);
   }
 
+  public List<VideoEvidenceHit> searchEvidenceDirect(Long mediaId, VideoContext context) {
+    if (context.segments().isEmpty()) return List.of();
+    List<VideoChunk> chunks = resolveChunks(mediaId, context.segments());
+    return retrievalService.searchDirect(mediaId, context.userGoal(), chunks);
+  }
+
   public List<DirectoryEntry> buildDirectory(Long mediaId, VideoContext context) {
     if (context == null || context.segments().isEmpty()) return List.of();
     List<VideoContext.VideoSegment> segments = context.segments();

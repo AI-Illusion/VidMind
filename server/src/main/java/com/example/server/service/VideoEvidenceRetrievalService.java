@@ -46,7 +46,16 @@ public class VideoEvidenceRetrievalService {
   }
 
   public List<VideoEvidenceHit> search(Long mediaId, String query, List<VideoChunk> chunks) {
-    return rank(mediaId, query, chunks).stream()
+    return rank(mediaId, retrievalIntent(query), chunks).stream()
+        .filter(s -> s.score() > 0.05 || s.transcriptScore() > 0 || s.visualScore() > 0)
+        .limit(MAX_USER_HITS)
+        .map(this::toHit)
+        .toList();
+  }
+
+  /** Agent 工具直连检索：query 已由主模型生成，跳过二次 LLM 检索规划，直接走向量 + BM25 + OCR 融合排序。 */
+  public List<VideoEvidenceHit> searchDirect(Long mediaId, String query, List<VideoChunk> chunks) {
+    return rank(mediaId, directIntent(query), chunks).stream()
         .filter(s -> s.score() > 0.05 || s.transcriptScore() > 0 || s.visualScore() > 0)
         .limit(MAX_USER_HITS)
         .map(this::toHit)
@@ -54,7 +63,11 @@ public class VideoEvidenceRetrievalService {
   }
 
   private List<ScoredSegment> rank(Long mediaId, String goal, List<VideoChunk> chunks) {
-    VideoRetrievalIntent intent = retrievalIntent(goal);
+    return rank(mediaId, retrievalIntent(goal), chunks);
+  }
+
+  private List<ScoredSegment> rank(
+      Long mediaId, VideoRetrievalIntent intent, List<VideoChunk> chunks) {
     List<Double> queryEmbedding = embed(intent.semanticQuery());
     Map<String, Double> vectorScores = vectorScores(mediaId, queryEmbedding);
 
@@ -180,6 +193,11 @@ public class VideoEvidenceRetrievalService {
     return dot / (Math.sqrt(leftLength) * Math.sqrt(rightLength));
   }
 
+  private VideoRetrievalIntent directIntent(String query) {
+    List<String> terms = fallbackTerms(query);
+    return new VideoRetrievalIntent(query, terms, terms);
+  }
+
   private VideoRetrievalIntent retrievalIntent(String goal) {
     try {
       VideoRetrievalIntent intent = deepSeekUtils.planRetrieval(goal);
@@ -188,7 +206,7 @@ public class VideoEvidenceRetrievalService {
       AgentExecutionBudget.propagateCancellation(e);
       telemetry.incrementCurrent("retrievalIntentFallbacks", 1);
     }
-    return new VideoRetrievalIntent(goal, fallbackTerms(goal), fallbackTerms(goal));
+    return directIntent(goal);
   }
 
   private List<Double> embed(String text) {

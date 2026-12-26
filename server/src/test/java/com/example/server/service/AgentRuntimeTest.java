@@ -207,4 +207,71 @@ class AgentRuntimeTest {
     assertEquals(25, state.round());
     verify(store).publish(eq(1L), eq(state), eq(AnalysisMode.GENERAL), any());
   }
+
+  @Test
+  void compactDirectoryHidesGetVideoOverviewWhenFullyIncludedAndNotebookKeepsSixRecentEntries() {
+    var segments = new java.util.ArrayList<VideoContext.VideoSegment>();
+    var directory = new java.util.ArrayList<DirectoryEntry>();
+    for (int i = 0; i < 12; i++) {
+      long start = i * 360_000L;
+      segments.add(
+          new VideoContext.VideoSegment(start, start + 60_000L, "第" + i + "段", null, null));
+      directory.add(
+          new DirectoryEntry(start, start + 360_000L, "主题" + (i + 1), List.of("关键词" + i), 2));
+    }
+    var longContext = new VideoContext("private://pc", "装机教程", segments);
+    when(retrieval.buildDirectory(eq(1L), any())).thenReturn(directory);
+    when(retrieval.searchEvidenceDirect(eq(1L), any()))
+        .thenReturn(List.of(new VideoEvidenceHit(0, 60_000, "ASR", "主板安装", "主板安装", List.of())));
+    var toolsSeen = new java.util.ArrayList<List<dev.langchain4j.agent.tool.ToolSpecification>>();
+    when(model.decide(anyString(), anyString(), anyList()))
+        .thenAnswer(
+            invocation -> {
+              toolsSeen.add(invocation.getArgument(2));
+              return toolsSeen.size() == 1
+                  ? action("searchEvidence", "query", "主板安装")
+                  : action("answer", "body", "已完成");
+            });
+
+    var state = loop.run(1L, longContext, null);
+
+    assertTrue(state.result().guide().contains("已完成"));
+    assertFalse(
+        toolsSeen.getFirst().stream().anyMatch(t -> "getVideoOverview".equals(t.name())),
+        "12-entry directory fits in overview so getVideoOverview should be hidden");
+    verify(retrieval).searchEvidenceDirect(eq(1L), any());
+    verify(retrieval, never()).searchEvidence(anyLong(), any());
+
+    var book = AgentNotebook.empty();
+    for (int i = 1; i <= 8; i++) book = book.observe("step-" + i, false);
+    assertEquals(
+        List.of("step-3", "step-4", "step-5", "step-6", "step-7", "step-8"), book.recent());
+  }
+
+  @Test
+  void directEvidenceSearchSkipsNestedLlmRetrievalPlanning() {
+    var deepSeek = mock(DeepSeekUtils.class);
+    var embedding = mock(com.example.server.utils.EmbeddingUtils.class);
+    var qdrant = mock(QdrantVectorStore.class);
+    var repair = mock(VectorRepair.class);
+    when(embedding.embed(anyString())).thenReturn(List.of(1.0, 0.0));
+    when(qdrant.search(anyLong(), anyList(), anyInt())).thenReturn(List.of());
+    var service =
+        new VideoEvidenceRetrievalService(
+            repair, deepSeek, embedding, qdrant, new AgentTelemetry(null, json));
+    var chunk =
+        new VideoChunk(
+            0,
+            60_000,
+            "CPU 安装与对齐三角标记",
+            List.of("CPU", "三角标记"),
+            List.of(new VideoContext.VideoSegment(0, 60_000, "对齐三角标记放下 CPU", List.of("CPU"), null)),
+            List.of(1.0, 0.0));
+
+    var hits = service.searchDirect(23L, "CPU 对齐三角标记", List.of(chunk));
+
+    assertEquals(1, hits.size());
+    assertTrue(hits.getFirst().snippet().contains("CPU"));
+    verify(deepSeek, never()).planRetrieval(anyString());
+  }
 }

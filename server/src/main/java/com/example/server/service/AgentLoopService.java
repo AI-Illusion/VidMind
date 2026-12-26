@@ -76,7 +76,7 @@ public class AgentLoopService {
       TaskEventService events,
       @Value("${agent.budget.max-actions:60}") int actions,
       @Value("${agent.budget.max-duration-ms:120000}") long duration,
-      @Value("${agent.budget.max-estimated-tokens:50000}") long tokens,
+      @Value("${agent.budget.max-estimated-tokens:600000}") long tokens,
       @Value("${agent.budget.max-estimated-cost:0}") double cost) {
     this.model = model;
     this.retrieval = retrieval;
@@ -119,15 +119,24 @@ public class AgentLoopService {
        简短问题证据充分可直接用 Markdown 回答。长稿按知识点 writeSection，可跨多个不连续时段，
        不把物理切片当章节。高风险或冲突内容可 reviewSection，再决定补查、修订或保留疑问。
        明确区分视频事实、推断和课外扩展，引用实际片段时间 [MM:SS]，严禁编造原话。
+       长视频按主题逐章推进：查清一个主题后立即 writeSection 落盘，再调研下一主题，避免连续检索多轮才动笔。
        保留重要发现用 saveFinding。缺证时标注不确定性，不反复调用相同工具。
        有章节后必须用 finish 发布，不重复输出已写正文。只返回工具调用或最终回答，勿输出内部思考。
        """
             + (profile == null ? "" : profile.focus() + profile.writing() + profile.review());
     if (!persist) instruction += "本次为追问，聚焦当前问题，优先直接回答。";
+    String formattedDirectory = formatDirectory(directory, 0);
+    boolean fullOverviewIncluded =
+        context.segments().size() <= 6
+            || (directory.size() <= 20 && formattedDirectory.length() <= 4800);
     String overview =
         context.segments().size() <= 6
             ? timeline(context, 0, context.segments().size(), 4200)
-            : clip(directory.toString(), 3000);
+            : clip(formattedDirectory, 4800);
+    List<ToolSpecification> availableTools =
+        fullOverviewIncluded
+            ? TOOLS.stream().filter(t -> !"getVideoOverview".equals(t.name())).toList()
+            : TOOLS;
     int budget = actionBudget(context, directory.size(), mode, persist, book.target() != null);
     telemetry.valueCurrent("actionBudget", budget);
     int runSteps = 0;
@@ -146,12 +155,14 @@ public class AgentLoopService {
               + (plan == null ? "" : plan.tasks())
               + "\n可编辑范围 "
               + scope
-              + "\n目录条数 "
+              + "\n全片目录（共 "
               + directory.size()
-              + "，片尾毫秒 "
+              + " 条"
+              + (fullOverviewIncluded ? "，已完整展示" : "，每页10条，可调用 getVideoOverview 翻页")
+              + "），片尾毫秒 "
               + context.segments().getLast().endMs()
               + "\n"
-              + clip(overview, window)
+              + clip(overview, Math.max(window, 4800))
               + "\n已写章节 "
               + book.blocks().stream().map(b -> b.id() + " " + b.heading()).toList()
               + "\n保留发现 "
@@ -160,7 +171,7 @@ public class AgentLoopService {
               + history.substring(Math.max(0, history.length() - window))
               + "\n剩余行动次数（含提交） "
               + (budget - runSteps);
-      var action = model.decide(instruction, observation, TOOLS);
+      var action = model.decide(instruction, observation, availableTools);
       checkBudget(started, "模型");
       String name = action.name();
       JsonNode args =
@@ -184,8 +195,18 @@ public class AgentLoopService {
         switch (name) {
           case "getVideoOverview" -> {
             int offset = Math.toIntExact(number(args, "page"));
-            if (offset > directory.size() / 10) throw new IllegalArgumentException("目录页超出范围");
-            result = directory.stream().skip(offset * 10L).limit(10).toList().toString();
+            int totalPages = Math.max(1, (directory.size() + 9) / 10);
+            if (offset >= totalPages)
+              throw new IllegalArgumentException(
+                  "目录页超出范围，共 " + totalPages + " 页（0-" + (totalPages - 1) + "）");
+            var pageItems = directory.stream().skip(offset * 10L).limit(10).toList();
+            result =
+                "第 "
+                    + (offset + 1)
+                    + "/"
+                    + totalPages
+                    + " 页\n"
+                    + formatDirectory(pageItems, offset * 10);
           }
           case "readTimeline" -> result = near(context, number(args, "at"));
           case "searchEvidence" -> result = search(indexId, context, field(args, "query", 500));
@@ -278,7 +299,7 @@ public class AgentLoopService {
         result = "参数错误，请调整：" + invalid.getMessage();
       }
       checkBudget(started, name);
-      book = book.observe(name + " " + clip(result, 3500), name.equals("saveFinding"));
+      book = book.observe(name + " " + clip(result, 1800), name.equals("saveFinding"));
       runSteps++;
       if (id != null) checkpoints.saveNotebook(id, goal, mode, book);
     }
@@ -329,12 +350,34 @@ public class AgentLoopService {
 
   private String search(Long id, VideoContext context, String query) {
     var hits =
-        retrieval.searchEvidence(id, new VideoContext(context.source(), query, context.segments()));
+        retrieval.searchEvidenceDirect(
+            id, new VideoContext(context.source(), query, context.segments()));
     return hits.stream()
         .limit(6)
         .map(h -> h.startMs() + "-" + h.endMs() + " " + h.source() + " " + h.snippet())
         .toList()
         .toString();
+  }
+
+  private static String formatDirectory(
+      List<com.example.server.dto.DirectoryEntry> entries, int startIndex) {
+    if (entries == null || entries.isEmpty()) return "";
+    var sb = new StringBuilder();
+    for (int i = 0; i < entries.size(); i++) {
+      var e = entries.get(i);
+      sb.append(startIndex + i + 1)
+          .append(". [")
+          .append(e.startMs())
+          .append('-')
+          .append(e.endMs())
+          .append("ms] ")
+          .append(clip(e.summary(), 140));
+      if (!e.keywords().isEmpty()) {
+        sb.append(" | 词: ").append(String.join("、", e.keywords().stream().limit(6).toList()));
+      }
+      sb.append('\n');
+    }
+    return sb.toString().trim();
   }
 
   private static String field(JsonNode args, String key, int max) {
