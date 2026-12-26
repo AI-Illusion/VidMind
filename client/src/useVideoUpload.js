@@ -1,6 +1,6 @@
 import { ref, computed } from 'vue'
 import { apiRequest, captureAuthSession } from './api.js'
-import { importVideo } from '../../extension/lib/linkImport.js'
+import { importVideo } from './linkImport.js'
 import {
   abandonUpload,
   formatBytes,
@@ -10,14 +10,7 @@ import {
   validateVideoFile,
 } from './chunkUpload.js'
 
-export function useVideoUpload({
-  currentUser,
-  showMsg,
-  openAuthModal,
-  fetchList,
-  openAgent,
-  demo = false,
-}) {
+export function useVideoUpload({ currentUser, showMsg, openAuthModal, fetchList, openAgent }) {
   const file = ref(null)
   const videoUrl = ref('')
   const uploading = ref(false)
@@ -109,11 +102,6 @@ export function useVideoUpload({
   const uploadFile = async () => {
     const target = file.value
     if (!target) return
-    if (demo) {
-      file.value = null
-      showMsg('演示模式：已模拟完成分片上传')
-      return
-    }
 
     const controller = new AbortController()
     const requestVersion = ++uploadRequestVersion
@@ -208,11 +196,6 @@ export function useVideoUpload({
     if (!normalizedUrl) return
     if (uploading.value) {
       showMsg('已有上传任务在进行，请等当前任务结束', true)
-      return
-    }
-    if (demo) {
-      videoUrl.value = ''
-      showMsg('演示模式：已模拟完成链接解析')
       return
     }
 

@@ -11,8 +11,8 @@
     "build": "vite build",
     "test": "node --test \"src/**/*.test.js\"",
     "preview": "vite preview",
-    "format": "prettier --write \"src/**/*.{js,vue,css}\" \"*.{js,json,html}\" \"../extension/**/*.{js,css,html,json}\" ../.prettierrc.json",
-    "format:check": "prettier --check \"src/**/*.{js,vue,css}\" \"*.{js,json,html}\" \"../extension/**/*.{js,css,html,json}\" ../.prettierrc.json"
+    "format": "prettier --write \"src/**/*.{js,vue,css}\" \"*.{js,json,html}\" ../.prettierrc.json",
+    "format:check": "prettier --check \"src/**/*.{js,vue,css}\" \"*.{js,json,html}\" ../.prettierrc.json"
   },
   "dependencies": {
     "katex": "^0.19.1",

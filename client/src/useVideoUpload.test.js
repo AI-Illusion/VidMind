@@ -3,11 +3,10 @@ import assert from 'node:assert/strict'
 import { ref } from 'vue'
 import { useVideoUpload } from './useVideoUpload.js'
 
-function setup(currentUser, demo = false) {
+function setup(currentUser) {
   const log = []
   const upload = useVideoUpload({
     currentUser: ref(currentUser),
-    demo,
     openAuthModal: () => log.push('login'),
     showMsg: (msg) => log.push(msg),
     fetchList: () => log.push('refresh'),
@@ -58,4 +57,46 @@ test('a previous session cannot complete after reset', async (t) => {
   assert.equal(upload.videoUrl.value, '')
   assert.equal(upload.uploadProgress.value.filename, '')
   assert.equal(upload.uploading.value, false)
+})
+
+test('URL import waits through RUNNING and opens Agent with the completed media item', async (t) => {
+  const opened = []
+  const log = []
+  const upload = useVideoUpload({
+    currentUser: ref({ id: 15 }),
+    openAuthModal: () => log.push('login'),
+    showMsg: (msg) => log.push(msg),
+    fetchList: async () => log.push('refresh'),
+    openAgent: (media) => opened.push(media),
+  })
+  const storage = globalThis.localStorage
+  globalThis.localStorage = { getItem: () => 'fixture' }
+  t.after(() => {
+    if (storage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = storage
+  })
+  t.mock.method(globalThis, 'setTimeout', (fn) => {
+    queueMicrotask(fn)
+    return 0
+  })
+  const responses = [
+    { id: 'c65aef29-458e-4c65-8de0-29a77d5bf3f4', state: 'QUEUED', media: null },
+    { id: 'c65aef29-458e-4c65-8de0-29a77d5bf3f4', state: 'RUNNING', media: null },
+    {
+      id: 'c65aef29-458e-4c65-8de0-29a77d5bf3f4',
+      state: 'COMPLETED',
+      media: { id: 20, filename: 'WEB_demo.mp4' },
+    },
+  ]
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ code: 0, message: 'success', data: responses.shift() }),
+  )
+
+  upload.videoUrl.value = 'https://www.bilibili.com/video/BV1BRSFzuEUs/'
+  await upload.handleUrlUpload()
+
+  assert.equal(globalThis.fetch.mock.calls.length, 3)
+  assert.deepEqual(opened, [{ id: 20, filename: 'WEB_demo.mp4' }])
+  assert.equal(upload.uploading.value, false)
+  assert.equal(upload.videoUrl.value, '')
 })

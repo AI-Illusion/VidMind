@@ -1,13 +1,9 @@
 import { ref } from 'vue'
 import { apiRequest } from './api.js'
-export function useAudioDownload(showMsg, DEMO_MODE) {
+export function useAudioDownload(showMsg) {
   const audioBytes = ref(0)
   const audioDownload = ref(null)
   const downloadAudio = async (item) => {
-    if (DEMO_MODE) {
-      showMsg(`演示模式：${item.filename} 音频已准备`)
-      return
-    }
     let fileName = item.filename || 'audio.mp3'
     fileName = fileName.replace(/\.[^/.]+$/, '') + '.mp3'
     audioDownload.value?.abort()

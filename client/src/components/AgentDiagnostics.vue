@@ -12,37 +12,8 @@
     <span class="quality-chip" :class="{ ok: evaluation.structuredValid }">
       结构完整 {{ evaluation.structuredValid ? '通过' : '待完善' }}
     </span>
-    <span class="quality-chip">
-      引文匹配 {{ formatPercent(evaluation.citationMatchRate ?? evaluation.evidenceSupportRate) }}
-    </span>
-    <span
-      class="quality-chip"
-      :class="{
-        ok: evaluation.criticPassed,
-        warn: !evaluation.criticPassed && evaluation.criticStatus !== 'PENDING',
-      }"
-    >
-      Critic
-      {{
-        evaluation.criticPassed
-          ? '通过'
-          : evaluation.criticStatus === 'PENDING'
-            ? '待校验'
-            : '未通过，请核验'
-      }}
-    </span>
-    <span v-if="evaluation.semanticStatus" class="quality-chip" role="status">
-      {{ status[evaluation.semanticStatus] || '语义待核验' }}
-    </span>
-    <span v-if="evaluation.contradictedClaims" class="quality-chip danger">
-      矛盾 {{ evaluation.contradictedClaims }} 条
-    </span>
-    <span v-if="evaluation.unverifiedClaims" class="quality-chip warn">
-      待核验 {{ evaluation.unverifiedClaims }} 条
-    </span>
-    <span v-if="evaluation.missingClaims" class="quality-chip warn">
-      缺少引文 {{ evaluation.missingClaims }} 条
-    </span>
+    <span class="quality-chip">原始引文 {{ evaluation.citations || 0 }} 条</span>
+    <span v-if="evaluation.needsReview" class="quality-chip warn">存在待确认内容</span>
   </div>
 </template>
 
@@ -52,12 +23,4 @@ defineProps({
   traceStages: { type: Array, required: true },
   evaluation: Object,
 })
-const status = {
-  MODEL_REVIEWED: '非逐字结论已由模型核对，建议复核',
-  DIRECT_QUOTE: '结论均为直接引文',
-  CONTRADICTED: '结论与引文有冲突',
-  MISSING: '结论缺少引文',
-  UNVERIFIED: '存在非逐字结论，请核验',
-}
-const formatPercent = (value) => `${Math.round((Number(value) || 0) * 100)}%`
 </script>

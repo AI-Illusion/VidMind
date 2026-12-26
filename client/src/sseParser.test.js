@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { createSseFrameParser, isTerminalTaskEvent, consumeTaskStream } from '../lib/sseParser.js'
+import { createSseFrameParser, isTerminalTaskEvent, consumeTaskStream } from './sseParser.js'
 
 test('cancellation discards buffered events and releases the transport', async () => {
   const controller = new AbortController()
@@ -74,12 +75,12 @@ test('多行 data 按换行拼接且 event 行被忽略', () => {
     [
       'event: task-status',
       'data: {"state":"PROCESSING",',
-      'data: "stage":"CRITIC_STARTED"}',
+      'data: "stage":"AGENT_LOOP"}',
       '',
       '',
     ].join('\n'),
   )
-  assert.deepEqual(events, [{ state: 'PROCESSING', stage: 'CRITIC_STARTED' }])
+  assert.deepEqual(events, [{ state: 'PROCESSING', stage: 'AGENT_LOOP' }])
 })
 
 test('无 data 行的帧（注释/心跳）被跳过', () => {
@@ -97,7 +98,7 @@ test('端到端：从 ReadableStream 消费直到终态', async () => {
     'data: {"state":"QUEUED","stage":null}\n\n' +
       'data: {"state":"PROCESSING","stage":"RETRIEVAL"}\n\n' +
       'data: {"state":"COMPLETED","result":"# 分析报告"}\n\n' +
-      'data: {"state":"PROCESSING","stage":"CRITIC_STARTED"}\n\n',
+      'data: {"state":"PROCESSING","stage":"AGENT_LOOP"}\n\n',
   )
   const reader = body.getReader()
   const parser = createSseFrameParser()
@@ -123,7 +124,7 @@ test('端到端：从 ReadableStream 消费直到终态', async () => {
 test('终态判定只认 COMPLETED 与 FAILED', () => {
   assert.equal(isTerminalTaskEvent({ state: 'COMPLETED' }), true)
   assert.equal(isTerminalTaskEvent({ state: 'FAILED' }), true)
-  assert.equal(isTerminalTaskEvent({ state: 'PROCESSING', stage: 'PLAN_COMPLETED' }), false)
+  assert.equal(isTerminalTaskEvent({ state: 'PROCESSING', stage: 'AGENT_LOOP' }), false)
   assert.equal(isTerminalTaskEvent({ state: 'QUEUED' }), false)
   assert.equal(isTerminalTaskEvent(null), false)
 })
@@ -147,7 +148,6 @@ test('a terminal event is delivered before a malformed frame in the same transpo
   assert.deepEqual(received, [{ state: 'COMPLETED' }])
 })
 
-import { readFileSync } from 'node:fs'
 test('shared task protocol handles UTF-8, heartbeat, CRLF and every byte boundary', async () => {
   const fixture = JSON.parse(
     readFileSync(new URL('../../test-fixtures/task-events.json', import.meta.url), 'utf8'),

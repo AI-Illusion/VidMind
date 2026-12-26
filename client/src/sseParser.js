@@ -1,4 +1,4 @@
-/** Incremental SSE parser shared by the web client and extension. */
+/** Incremental SSE parser for the web client. */
 export function createSseFrameParser() {
   let line = ''
   let afterCR = false

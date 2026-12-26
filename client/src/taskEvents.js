@@ -1,5 +1,5 @@
 import { apiRequest, captureAuthSession } from './api.js'
-import { consumeTaskStream } from '../../extension/lib/sseParser.js'
+import { consumeTaskStream } from './sseParser.js'
 import { isTerminalStatus } from './taskEventsPolicy.js'
 
 /**
@@ -48,6 +48,7 @@ export function createTaskStreams({ onActiveChange = () => {} } = {}) {
     streams.set(key, { controller, id, type, scope })
     publish()
     let reconnectAttempt = 0
+    let sequence = 0
     let previousStage
     const isActive = () =>
       !controller.signal.aborted &&
@@ -63,7 +64,11 @@ export function createTaskStreams({ onActiveChange = () => {} } = {}) {
     const run = async () => {
       while (isActive()) {
         try {
-          const response = await apiRequest(path, {
+          const target =
+            sequence && type === 'ai'
+              ? path + (path.includes('?') ? '&' : '?') + 'after=' + sequence
+              : path
+          const response = await apiRequest(target, {
             headers: { Accept: 'text/event-stream' },
             signal: controller.signal,
             timeoutMs: 30 * 60 * 1000,
@@ -101,6 +106,7 @@ export function createTaskStreams({ onActiveChange = () => {} } = {}) {
                 reconnectAttempt = 0
               if (event.stage) previousStage = event.stage
               await onEvent(event, controller.signal)
+              if (Number.isSafeInteger(event.sequence)) sequence = event.sequence
             },
             controller.signal,
           )

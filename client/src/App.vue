@@ -400,12 +400,12 @@
         </div>
 
         <div class="bento-card">
-          <div class="bento-index">02 · CRITIC LOOP</div>
-          <h4>Claim 级证据闭环核验</h4>
-          <p>Planner-Executor-Critic 自动校验结论与语音/OCR 原文一致性，缺失证据定向补检重跑。</p>
+          <div class="bento-index">02 · VIDEO AGENT</div>
+          <h4>按知识点组织图文笔记</h4>
+          <p>Agent 按需回看画面、查找原话和审阅章节。你可以单独改写一节，保留其他内容。</p>
           <div class="bento-preview">
-            <span class="mini-pill ok">Critic 通过</span>
-            <span class="mini-line">引文匹配 100% · 0 矛盾</span>
+            <span class="mini-pill ok">按需补证</span>
+            <span class="mini-line">查看原文 · 修订章节</span>
           </div>
         </div>
 
@@ -537,6 +537,49 @@
             </div>
             <p v-if="sidebar.playbackUrl">点击分析结果中的时间戳，可跳转到对应画面</p>
           </div>
+          <details
+            v-if="sidebar.visible && sidebar.type === 'ai' && !sidebar.loading"
+            :key="sidebar.mediaId"
+            class="agent-meta-block document-history"
+            @toggle="toggleHistory"
+          >
+            <summary>文稿历史 · 所有分析目标</summary>
+            <template v-if="sidebar.history">
+              <p v-if="sidebar.history.loading" role="status">正在读取文稿…</p>
+              <p v-else-if="sidebar.history.error" role="alert">{{ sidebar.history.error }}</p>
+              <p v-else-if="!sidebar.history.entries?.length">还没有历史文稿。</p>
+              <p v-else>最近 30 份文稿只供查阅，不会改动当前分析。</p>
+              <button
+                v-for="entry in sidebar.history.entries"
+                :key="entry.id"
+                type="button"
+                class="plan-edit-trigger"
+                :aria-pressed="sidebar.history.selected?.id === entry.id"
+                @click="browseHistory(entry)"
+              >
+                {{ entry.archived ? '迁移归档 · ' : ''
+                }}{{ entry.createdAt.replace('T', ' ').slice(0, 16) }} · {{ entry.title }}
+              </button>
+              <template v-if="sidebar.history.markdown">
+                <div class="result-actions">
+                  <button
+                    type="button"
+                    @click="
+                      exportDocument(sidebar.history.markdown, '-v' + sidebar.history.selected.id)
+                    "
+                  >
+                    导出此版本
+                  </button>
+                  <button type="button" @click="browseHistory()">收起预览</button>
+                </div>
+                <div
+                  class="markdown-content"
+                  v-html="renderMarkdown(sidebar.history.markdown)"
+                  @click="seekEvidence"
+                ></div>
+              </template>
+            </template>
+          </details>
           <div v-if="sidebar.type === 'ai' && sidebar.mode === 'compose'" class="agent-composer">
             <div class="mode-segmented" role="tablist" aria-label="分析模式">
               <button
@@ -589,6 +632,9 @@
           </div>
 
           <div v-else-if="sidebar.loading" class="agent-running">
+            <ol v-if="sidebar.actions.length" class="agent-meta-block" aria-label="最近工具调用">
+              <li v-for="(step, index) in sidebar.actions" :key="index">{{ step }}</li>
+            </ol>
             <div class="loading-state">
               <div class="quantum-loader small"></div>
               <p aria-live="polite">{{ loadingHeadline }}</p>
@@ -598,7 +644,7 @@
               <p class="loading-hint">可以关闭本面板，任务会在后台继续，完成后会通知你</p>
             </div>
             <div v-if="sidebar.plan?.tasks?.length" class="agent-meta-block">
-              <span class="meta-label">任务计划</span>
+              <span class="meta-label">修订要求</span>
               <ol>
                 <li v-for="task in sidebar.plan.tasks" :key="task">{{ task }}</li>
               </ol>
@@ -659,14 +705,34 @@
               </div>
               <div class="markdown-content" v-html="renderedMarkdown" @click="seekEvidence"></div>
               <details
-                v-if="sidebar.plan?.tasks?.length || traceStages.length"
+                v-if="
+                  sidebar.plan?.tasks?.length ||
+                  sidebar.documents?.chapters?.length ||
+                  traceStages.length
+                "
                 class="agent-inspector"
               >
                 <summary>分析详情</summary>
                 <div class="agent-inspector-content">
-                  <div v-if="sidebar.plan?.tasks?.length" class="agent-meta-block">
-                    <span class="meta-label">Planner 任务</span>
+                  <div
+                    v-if="sidebar.plan?.tasks?.length || sidebar.documents?.chapters?.length"
+                    class="agent-meta-block"
+                  >
+                    <span class="meta-label">文稿章节</span>
                     <div v-if="sidebar.editingPlan" class="plan-editor">
+                      <label v-if="sidebar.documents?.chapters?.length"
+                        >修订范围
+                        <select v-model="sidebar.revisionTarget">
+                          <option value="">全文</option>
+                          <option
+                            v-for="chapter in sidebar.documents.chapters"
+                            :key="chapter.id"
+                            :value="chapter.id"
+                          >
+                            {{ chapter.heading }}
+                          </option>
+                        </select>
+                      </label>
                       <div
                         v-for="(_, index) in sidebar.planDraft"
                         :key="index"
@@ -674,10 +740,16 @@
                       >
                         <input
                           v-model="sidebar.planDraft[index]"
+                          placeholder="输入修订要求，如：补充公式推导或精简案例"
                           maxlength="500"
-                          :aria-label="`任务 ${index + 1}`"
+                          :aria-label="`修订要求 ${index + 1}`"
                         />
-                        <button type="button" title="删除任务" @click="removePlanTask(index)">
+                        <button
+                          v-if="sidebar.planDraft.length > 1"
+                          type="button"
+                          title="删除修订要求"
+                          @click="removePlanTask(index)"
+                        >
                           ×
                         </button>
                       </div>
@@ -686,7 +758,7 @@
                         type="button"
                         @click="addPlanTask"
                       >
-                        添加任务
+                        添加修订要求
                       </button>
                       <div class="plan-editor-actions">
                         <button type="button" @click="cancelPlanEdit">取消</button>
@@ -695,16 +767,21 @@
                           :disabled="sidebar.rerunLoading"
                           @click="rerunWithPlan"
                         >
-                          {{ sidebar.rerunLoading ? '提交中' : '按新计划重跑' }}
+                          {{ sidebar.rerunLoading ? '提交中' : '提交修订' }}
                         </button>
                       </div>
                     </div>
                     <template v-else>
-                      <ol>
+                      <ol v-if="sidebar.documents?.chapters?.length">
+                        <li v-for="chapter in sidebar.documents.chapters" :key="chapter.id">
+                          {{ chapter.heading }}
+                        </li>
+                      </ol>
+                      <ol v-else>
                         <li v-for="task in sidebar.plan.tasks" :key="task">{{ task }}</li>
                       </ol>
                       <button type="button" class="plan-edit-trigger" @click="startPlanEdit">
-                        调整计划
+                        修订文稿
                       </button>
                     </template>
                   </div>
@@ -768,7 +845,6 @@
       <KnowledgeBaseModal
         :visible="showKbModal"
         :videos="list"
-        :demo-mode="DEMO_MODE"
         @close="showKbModal = false"
         @jump="jumpFromKnowledgeBase"
       />
@@ -793,19 +869,18 @@
 import { useAudioDownload } from './useAudioDownload.js'
 import { formatBytes } from './chunkUpload.js'
 import UploadPanel from './components/UploadPanel.vue'
+import { renderMarkdown } from './markdown.js'
 import AgentDiagnostics from './components/AgentDiagnostics.vue'
 import { useVideoUpload } from './useVideoUpload.js'
 import AuthDialog from './components/AuthDialog.vue'
 import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
 import { apiRequest, captureAuthSession, clearAuthToken, hasAuthToken, setAuthToken } from './api'
-import { DEMO_ITEM } from './demoData'
 import { createTaskStreams } from './taskEvents'
 import { useAnalysisWorkspace } from './useAnalysisWorkspace'
 import MediaCard from './components/MediaCard.vue'
 import KnowledgeBaseModal from './components/KnowledgeBaseModal.vue'
 
 // --- 变量定义 ---
-const DEMO_MODE = new URLSearchParams(window.location.search).has('demo')
 const THEME_STORAGE_KEY = 'vidmind:theme'
 const MESSAGE_TIMEOUT_MS = 4000
 const theme = ref(
@@ -936,7 +1011,6 @@ const {
   resetUpload,
 } = useVideoUpload({
   currentUser,
-  demo: DEMO_MODE,
   showMsg: (...args) => showMsg(...args),
   fetchList: (options) => fetchList(options),
   openAuthModal: () => openAuthModal(),
@@ -976,7 +1050,6 @@ const fetchList = async ({ notify = false, more = false } = {}) => {
   const requestVersion = ++listRequestVersion
   const isCurrentSession = captureAuthSession()
   const isCurrentRequest = () => requestVersion === listRequestVersion && isCurrentSession()
-  if (DEMO_MODE) return list.value
   if (!currentUser.value) {
     list.value = []
     return list.value
@@ -1018,11 +1091,11 @@ const {
   selectAnalysisMode,
   submitAgent,
   startNewAnalysis,
-  showDemoResult,
   startPlanEdit,
   cancelPlanEdit,
   addPlanTask,
   removePlanTask,
+  browseHistory,
   rerunWithPlan,
   submitFollowUp,
   searchEvidence,
@@ -1032,7 +1105,6 @@ const {
   resetWorkspace,
   discardMediaWorkspace,
 } = useAnalysisWorkspace({
-  demoMode: DEMO_MODE,
   taskStreams,
   showMessage: showMsg,
   refreshMediaList: fetchList,
@@ -1097,14 +1169,11 @@ const focusEvidence = async (hit) => {
   const id = sidebar.value.mediaId
   hit.fetching = true
   try {
-    let detail = hit
-    if (!DEMO_MODE) {
-      const response = await apiRequest(
-        '/analysis/evidence-detail?' + new URLSearchParams({ id, startMs: hit.startMs }),
-      )
-      if (!response.ok) return
-      detail = await response.json()
-    }
+    const response = await apiRequest(
+      '/analysis/evidence-detail?' + new URLSearchParams({ id, startMs: hit.startMs }),
+    )
+    if (!response.ok) return
+    const detail = await response.json()
     if (id === sidebar.value.mediaId && sidebar.value.evidenceResults.includes(hit))
       hit.expanded = [detail.transcript, ...(detail.ocrTexts || [])].filter(Boolean).join('\n')
   } catch {
@@ -1200,8 +1269,14 @@ const resultFileBaseName = () => {
   return cleaned || (sidebar.value.type === 'ai' ? 'analysis' : 'transcript')
 }
 
-const downloadResult = () => {
-  const content = sidebar.value.content
+const toggleHistory = (event) => {
+  if (event.target.open) browseHistory()
+  else sidebar.value.history = null
+}
+
+const downloadResult = () => exportDocument(sidebar.value.content)
+
+const exportDocument = (content, suffix = '') => {
   if (!content) {
     showMsg('还没有可导出的内容', true)
     return
@@ -1213,7 +1288,7 @@ const downloadResult = () => {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = `${resultFileBaseName()}.${isMarkdown ? 'md' : 'txt'}`
+  link.download = `${resultFileBaseName()}${suffix}.${isMarkdown ? 'md' : 'txt'}`
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
@@ -1223,12 +1298,6 @@ const downloadResult = () => {
 }
 
 const deleteItem = async (item) => {
-  if (DEMO_MODE) {
-    list.value = list.value.filter((i) => i.id !== item.id)
-    discardMediaWorkspace(item.id)
-    showMsg('演示任务已移除')
-    return
-  }
   if (deletingId.value) return
   const runningTask = activeTaskByMedia.value.get(String(item.id))
   const warning = runningTask
@@ -1258,7 +1327,7 @@ const deleteItem = async (item) => {
   }
 }
 
-const { audioBytes, audioDownload, downloadAudio } = useAudioDownload(showMsg, DEMO_MODE)
+const { audioBytes, audioDownload, downloadAudio } = useAudioDownload(showMsg)
 const restoreFocus = (element) => {
   if (element?.isConnected && typeof element.focus === 'function') element.focus()
 }
@@ -1367,7 +1436,7 @@ const handleAuth = async () => {
 }
 /** 退出与登录失效走同一套清理，避免两处漏掉不同的字段。 */
 const onExternalSession = (event) => {
-  if (!['authToken', 'user', null].includes(event.key) || DEMO_MODE) return
+  if (!['authToken', 'user', null].includes(event.key)) return
   resetSessionState(false)
   const saved = localStorage.getItem('user')
   if (saved && hasAuthToken()) {
@@ -1476,13 +1545,6 @@ onMounted(() => {
   window.addEventListener('online', handleOnline)
   window.addEventListener('offline', handleOffline)
   window.addEventListener('beforeunload', handleBeforeUnload)
-  if (DEMO_MODE) {
-    currentUser.value = { id: 1, nickname: 'Agent Demo' }
-    list.value = [DEMO_ITEM]
-    openAgent(DEMO_ITEM)
-    showDemoResult()
-    return
-  }
   const savedUser = localStorage.getItem('user')
   if (savedUser && hasAuthToken()) {
     try {
@@ -3220,6 +3282,19 @@ onUnmounted(() => {
 
 .agent-inspector summary:hover {
   color: var(--text-primary);
+}
+
+.document-history summary {
+  cursor: pointer;
+}
+.document-history .plan-edit-trigger {
+  display: block;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}
+.document-history .plan-edit-trigger[aria-pressed='true'] {
+  text-decoration: underline;
 }
 
 .agent-inspector-content {

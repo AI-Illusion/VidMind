@@ -26,7 +26,6 @@ beforeEach(() => {
 function setup() {
   const starts = []
   const workspace = useAnalysisWorkspace({
-    demoMode: false,
     taskStreams: { has: () => false, start: (...args) => starts.push(args), stopMedia() {} },
     showMessage() {},
     refreshMediaList: async () => {},
@@ -45,7 +44,7 @@ test('late history cannot replace a new submission and old metadata is cleared',
   const workspace = setup()
   const opening = workspace.openAgent(item)
   workspace.sidebar.value.plan = { tasks: ['old plan'] }
-  workspace.sidebar.value.evaluation = { criticPassed: true }
+  workspace.sidebar.value.evaluation = { structuredValid: true, citations: 2 }
   workspace.sidebar.value.feedback = 1
   await workspace.submitAgent()
   history.resolve(json({ state: 'COMPLETED', result: 'old result' }))
@@ -279,4 +278,87 @@ test('legacy stored modes and pre-v2 drafts normalize cleanly to LEARNING with e
   await w.openAgent(item)
   assert.equal(w.sidebar.value.analysisMode, 'LEARNING')
   assert.equal(w.sidebar.value.goal, '')
+})
+
+test('archived documents open without a new analysis and never replace a draft or result', async () => {
+  const entry = { id: 19, archived: true }
+  globalThis.fetch = async (url) => {
+    if (url === '/analysis/documents/history?id=7') return json([entry])
+    if (url === '/analysis/documents/19?id=7') return json('archived')
+    return json({ state: 'NOT_STARTED' })
+  }
+  const w = setup()
+  await w.openAgent(item)
+  w.sidebar.value.goal = 'new topic'
+  await w.browseHistory()
+  assert.deepEqual(w.sidebar.value.history.entries, [entry])
+  await w.browseHistory(entry)
+  assert.equal(w.sidebar.value.history.markdown, 'archived')
+  assert.equal(w.sidebar.value.goal, 'new topic')
+  assert.equal(w.sidebar.value.content, '')
+  assert.equal(w.sidebar.value.mode, 'compose')
+  assert.equal(w.starts.length, 0)
+})
+
+test('a slow document preview cannot replace a later selection', async () => {
+  const slow = deferred()
+  globalThis.fetch = async (url) => (url.includes('/documents/1?') ? slow.promise : json('second'))
+  const w = setup()
+  const first = w.browseHistory({ id: 1 })
+  await w.browseHistory({ id: 2 })
+  slow.resolve(json('first'))
+  await first
+  assert.equal(w.sidebar.value.history.markdown, 'second')
+})
+
+test('startPlanEdit starts with an empty revision prompt even when a long video has over 5 chapters', async () => {
+  const payloads = []
+  globalThis.fetch = async (url, options) => {
+    if (url.startsWith('/analysis/agent-revise')) {
+      payloads.push(JSON.parse(options.body))
+      return json(null)
+    }
+    if (url.startsWith('/analysis/analysis-status'))
+      return json({ state: 'COMPLETED', result: 'long report' })
+    return json(null)
+  }
+  const w = setup()
+  await w.openAgent(item)
+  w.sidebar.value.plan = {
+    understoodGoal: 'goal',
+    tasks: ['第一章', '第二章', '第三章', '第四章', '第五章', '第六章', '第七章'],
+  }
+  w.sidebar.value.documents = {
+    versions: [{ id: 10 }],
+    chapters: [
+      { id: 'c1', heading: '第一章' },
+      { id: 'c2', heading: '第二章' },
+      { id: 'c3', heading: '第三章' },
+      { id: 'c4', heading: '第四章' },
+      { id: 'c5', heading: '第五章' },
+      { id: 'c6', heading: '第六章' },
+      { id: 'c7', heading: '第七章' },
+    ],
+  }
+
+  w.startPlanEdit()
+  assert.deepEqual(w.sidebar.value.planDraft, [''])
+  assert.equal(w.sidebar.value.revisionTarget, '')
+
+  w.sidebar.value.planDraft = ['补充公式推导步骤']
+  await w.rerunWithPlan()
+  assert.equal(payloads.length, 1)
+  assert.deepEqual(payloads[0].correctedTasks, ['补充公式推导步骤'])
+  assert.equal(payloads[0].sectionId, null)
+  assert.match(w.sidebar.value.statusMessage, /全文修订/)
+
+  w.sidebar.value.loading = false
+  w.startPlanEdit()
+  w.sidebar.value.revisionTarget = 'c6'
+  w.sidebar.value.planDraft = ['精简本节案例']
+  await w.rerunWithPlan()
+  assert.equal(payloads.length, 2)
+  assert.deepEqual(payloads[1].correctedTasks, ['精简本节案例'])
+  assert.equal(payloads[1].sectionId, 'c6')
+  assert.match(w.sidebar.value.statusMessage, /第六章/)
 })

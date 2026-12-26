@@ -148,7 +148,6 @@ import { renderMarkdown } from '../markdown.js'
 const props = defineProps({
   visible: { type: Boolean, default: false },
   videos: { type: Array, default: () => [] },
-  demoMode: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['close', 'jump'])
@@ -216,26 +215,6 @@ const ask = async () => {
   error.value = ''
   result.value = null
   try {
-    if (props.demoMode) {
-      result.value = {
-        answer:
-          '演示模式下展示了跨视频 RAG 综合问答能力：结合已选视频的 Qdrant 向量召回与画面 OCR 证据，可跨视频横向对比并一键跳转到任意视频的原片时间点。',
-        hits: props.videos.slice(0, 2).map((v, i) => ({
-          mediaId: v.id,
-          filename: v.filename,
-          startMs: i * 120000,
-          endMs: (i + 1) * 120000,
-          score: 0.89 - i * 0.06,
-          source: 'ASR+OCR',
-          snippet: '演示跨视频证据命中片段，点击可直接跳转到对应视频播放位置。',
-        })),
-        searchedVideos: props.videos.length,
-        indexedVideos: props.videos.length,
-        qdrantHits: 2,
-        durationMs: 420,
-      }
-      return
-    }
     const response = await apiRequest('/analysis/kb/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

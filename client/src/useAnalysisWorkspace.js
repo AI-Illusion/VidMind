@@ -1,6 +1,5 @@
 import { computed, ref, watch } from 'vue'
 import { API_BASE, apiRequest, captureAuthSession } from './api.js'
-import { DEMO_EVALUATION, DEMO_ITEM, DEMO_PLAN, DEMO_RESULT, DEMO_TRACE } from './demoData.js'
 import { renderMarkdown } from './markdown.js'
 
 const DEFAULT_ANALYSIS_MODE = 'LEARNING'
@@ -60,9 +59,9 @@ const GOAL_CHIPS_BY_MODE = {
 const STAGE_LABELS = {
   VIDEO_CONTEXT: '解析语音与画面',
   RETRIEVAL: '检索相关证据',
-  PLANNER: '拆解分析任务',
-  EXECUTOR: '生成结构化结果',
-  CRITIC: '核验结论与证据',
+  AGENT_LOOP: '调查证据与撰稿',
+  AGENT_DECISION: '选择工具',
+  SEMANTIC_REVIEW: '语义审阅',
 }
 
 function createSidebarState() {
@@ -89,6 +88,10 @@ function createSidebarState() {
     evidenceLoading: false,
     evidenceResults: [],
     evidenceError: '',
+    history: null,
+    documents: null,
+    revisionTarget: '',
+    actions: [],
     plan: null,
     trace: null,
     evaluation: null,
@@ -101,7 +104,6 @@ function createSidebarState() {
 }
 
 export function useAnalysisWorkspace({
-  demoMode,
   taskStreams,
   showMessage,
   refreshMediaList,
@@ -151,6 +153,7 @@ export function useAnalysisWorkspace({
     sidebar.value.visible = true
     sidebar.value.type = type
     sidebar.value.title = title
+    sidebar.value.history = null
     sidebar.value.loading = true
     sidebar.value.content = ''
     sidebar.value.error = ''
@@ -160,7 +163,7 @@ export function useAnalysisWorkspace({
   }
 
   const closeSidebar = () => {
-    if (!demoMode && sidebar.value.type === 'ai' && sidebar.value.mediaId) {
+    if (sidebar.value.type === 'ai' && sidebar.value.mediaId) {
       // goal 与 mode 一起持久化:二者共同决定任务身份,重开时必须成对恢复,
       // 否则会用错模式去查状态,导致"上次的分析结果查不到"。
       saveGoalDraft(sidebar.value.mediaId, sidebar.value.goal)
@@ -169,6 +172,7 @@ export function useAnalysisWorkspace({
     evidenceRequestVersion += 1
     historyRequestVersion += 1
     sidebar.value.evidenceLoading = false
+    sidebar.value.history = null
     sidebar.value.visible = false
   }
 
@@ -212,8 +216,9 @@ export function useAnalysisWorkspace({
     ]
     if (includeEvaluation) requests.push(apiRequest(`/analysis/agent-evaluation?${params}`))
 
+    if (includeEvaluation) requests.push(apiRequest(`/analysis/documents?${params}`))
     const settled = await Promise.allSettled(requests)
-    const [plan, trace, evaluation] = await Promise.all(settled.map(readSettledJson))
+    const [plan, trace, evaluation, documents] = await Promise.all(settled.map(readSettledJson))
     if (
       !isCurrent() ||
       version !== metadataRequestVersion ||
@@ -221,6 +226,7 @@ export function useAnalysisWorkspace({
     )
       return
     if (plan && !sidebar.value.editingPlan) sidebar.value.plan = plan
+    if (documents?.versions) sidebar.value.documents = documents
     if (trace) sidebar.value.trace = trace
     if (includeEvaluation && evaluation) sidebar.value.evaluation = evaluation
   }
@@ -287,6 +293,9 @@ export function useAnalysisWorkspace({
           sidebar.value.streamRetry = 0
           if (status.message && (status.state === 'PROCESSING' || status.state === 'QUEUED')) {
             sidebar.value.statusMessage = status.message
+            if (status.stage === 'AGENT_LOOP' && sidebar.value.actions.at(-1) !== status.message) {
+              sidebar.value.actions = [...sidebar.value.actions, status.message].slice(-12)
+            }
           }
         }
         if (
@@ -328,12 +337,6 @@ export function useAnalysisWorkspace({
 
   const transcribe = async (id) => {
     const item = findMediaItem(id)
-    if (demoMode) {
-      openSidebar('text', 'ASR 转写结果')
-      sidebar.value.content = item?.transcriptText || DEMO_ITEM.transcriptText
-      sidebar.value.loading = false
-      return
-    }
     const panelTitle = item?.filename ? `全量文字提取 · ${item.filename}` : '全量文字提取'
     if (taskStreams.has(id, 'text')) {
       openSidebar('text', panelTitle)
@@ -408,6 +411,7 @@ export function useAnalysisWorkspace({
     sidebar.value.streamRetry = 0
     try {
       const params = new URLSearchParams({ id: String(id), goal, mode: resolvedMode })
+      params.set('requestId', crypto.randomUUID())
       const response = await apiRequest(`/analysis/ai?${params}`, { method: 'POST' })
       const message = await response.text()
       if (!isCurrentSession()) return
@@ -421,6 +425,8 @@ export function useAnalysisWorkspace({
           showMessage(message, true)
           sidebar.value.loading = false
           sidebar.value.statusMessage = ''
+          sidebar.value.documents = null
+          sidebar.value.actions = []
           sidebar.value.mode = 'compose'
           sidebar.value.error = message
         }
@@ -430,6 +436,8 @@ export function useAnalysisWorkspace({
       refreshAgentMeta(id, goal, false, resolvedMode)
     } catch (error) {
       if (isCurrent() && isCurrentWorkspace(id, 'ai', goal, resolvedMode)) {
+        sidebar.value.documents = null
+        sidebar.value.actions = []
         sidebar.value.mode = 'compose'
         sidebar.value.error = error.message || String(error)
         sidebar.value.loading = false
@@ -443,9 +451,9 @@ export function useAnalysisWorkspace({
     const historyVersion = ++historyRequestVersion
     const isCurrent = captureWorkspace()
     evidenceRequestVersion += 1
-    const goal = demoMode ? '' : loadGoalDraft(item.id)
+    const goal = loadGoalDraft(item.id)
     // 恢复上次使用的模式,与 goal 一起构成任务身份;缺省为图文精讲(LEARNING)。
-    const analysisMode = demoMode ? DEFAULT_ANALYSIS_MODE : loadModeDraft(item.id)
+    const analysisMode = loadModeDraft(item.id)
     const effectiveGoal = resolveEffectiveGoal(goal, analysisMode)
     sidebar.value = {
       ...createSidebarState(),
@@ -455,7 +463,6 @@ export function useAnalysisWorkspace({
       goal,
       analysisMode,
     }
-    if (demoMode) return
 
     loadPlayback(item.id)
     try {
@@ -511,15 +518,6 @@ export function useAnalysisWorkspace({
     }
   }
 
-  const showDemoResult = () => {
-    sidebar.value.mode = 'result'
-    sidebar.value.loading = false
-    sidebar.value.content = DEMO_RESULT
-    if (!sidebar.value.plan) sidebar.value.plan = DEMO_PLAN
-    sidebar.value.trace = DEMO_TRACE
-    sidebar.value.evaluation = DEMO_EVALUATION
-  }
-
   const submitAgent = async () => {
     if (sidebar.value.loading) return
     const draftGoal = sidebar.value.goal.trim()
@@ -528,7 +526,6 @@ export function useAnalysisWorkspace({
     historyRequestVersion += 1
     workspaceVersion += 1
     metadataRequestVersion += 1
-    const isCurrent = captureWorkspace()
     const mediaId = sidebar.value.mediaId
     evidenceRequestVersion += 1
     sidebar.value.evidenceLoading = false
@@ -541,6 +538,9 @@ export function useAnalysisWorkspace({
     saveGoalDraft(mediaId, draftGoal)
     saveModeDraft(mediaId, mode)
     Object.assign(sidebar.value, {
+      documents: null,
+      revisionTarget: '',
+      actions: [],
       plan: null,
       trace: null,
       evaluation: null,
@@ -552,16 +552,6 @@ export function useAnalysisWorkspace({
       planDraft: [],
       rerunLoading: false,
     })
-    if (demoMode) {
-      sidebar.value.mode = 'result'
-      sidebar.value.loading = true
-      sidebar.value.plan = DEMO_PLAN
-      sidebar.value.trace = DEMO_TRACE
-      setTimeout(() => {
-        if (isCurrent()) showDemoResult()
-      }, 450)
-      return
-    }
     await analyze(mediaId, effectiveGoal, mode)
   }
 
@@ -575,17 +565,50 @@ export function useAnalysisWorkspace({
   const startNewAnalysis = () => {
     historyRequestVersion += 1
     workspaceVersion += 1
+    sidebar.value.documents = null
+    sidebar.value.actions = []
     sidebar.value.mode = 'compose'
     sidebar.value.loading = false
     sidebar.value.error = ''
   }
 
+  // The preview is independent of the current draft, result and revision target.
+  const browseHistory = async (version = null) => {
+    const panel = sidebar.value
+    const session = captureAuthSession()
+    panel.history = {
+      entries: version ? panel.history?.entries : null,
+      selected: version,
+      loading: true,
+      markdown: '',
+      error: '',
+    }
+    const request = panel.history
+    try {
+      const response = await apiRequest(
+        `/analysis/documents/${version?.id ?? 'history'}?id=${panel.mediaId}`,
+      )
+      if (!response.ok) throw new Error(await response.text())
+      const data = await response.json()
+      if (session() && panel.history === request) {
+        if (version) request.markdown = data
+        else request.entries = data
+      }
+    } catch (error) {
+      if (session() && panel.history === request) request.error = error.message || '文稿加载失败'
+    } finally {
+      if (panel.history === request) request.loading = false
+    }
+  }
+
   const startPlanEdit = () => {
-    sidebar.value.planDraft = [...(sidebar.value.plan?.tasks || [])]
+    sidebar.value.revisionTarget = ''
+    sidebar.value.planDraft = ['']
     sidebar.value.editingPlan = true
   }
 
   const cancelPlanEdit = () => {
+    sidebar.value.revisionTarget = ''
     sidebar.value.editingPlan = false
     sidebar.value.planDraft = []
   }
@@ -600,12 +623,12 @@ export function useAnalysisWorkspace({
 
   const rerunWithPlan = async () => {
     if (sidebar.value.rerunLoading) return
-    const tasks = sidebar.value.planDraft.map((task) => task.trim()).filter(Boolean)
-    if (!tasks.length || tasks.length > 5) {
-      showMessage('计划需保留 1 至 5 个有效任务', true)
+    const instructions = sidebar.value.planDraft.map((task) => task.trim()).filter(Boolean)
+    if (!instructions.length || instructions.length > 5) {
+      showMessage('请填写 1 至 5 条修订要求', true)
       return
     }
-    // A revised plan is a new generation even when media, goal and mode are unchanged.
+    // A revision is a new generation even when media, goal and mode are unchanged.
     workspaceVersion += 1
     historyRequestVersion += 1
     metadataRequestVersion += 1
@@ -617,19 +640,14 @@ export function useAnalysisWorkspace({
     sidebar.value.evidenceLoading = false
     sidebar.value.evidenceResults = []
     sidebar.value.evidenceError = ''
-    if (demoMode) {
-      sidebar.value.plan = { ...DEMO_PLAN, tasks }
-      cancelPlanEdit()
-      sidebar.value.loading = true
-      setTimeout(() => {
-        if (isCurrent()) showDemoResult()
-      }, 450)
-      return
-    }
 
     const mediaId = sidebar.value.mediaId
     const analysisMode = normalizeMode(sidebar.value.analysisMode)
     const goal = resolveEffectiveGoal(sidebar.value.goal, analysisMode)
+    const sectionId = sidebar.value.revisionTarget || null
+    const targetChapter = sectionId
+      ? sidebar.value.documents?.chapters?.find((chapter) => chapter.id === sectionId)
+      : null
     sidebar.value.rerunLoading = true
     try {
       const reviseParams = new URLSearchParams({ mode: analysisMode })
@@ -639,22 +657,28 @@ export function useAnalysisWorkspace({
         body: JSON.stringify({
           mediaId,
           goal,
-          correctedTasks: tasks,
-          comment: '用户调整 Planner 任务后重新执行',
+          correctedTasks: instructions,
+          sectionId,
+          comment: targetChapter
+            ? `用户提交章节「${targetChapter.heading}」修订要求`
+            : '用户提交全文修订要求',
         }),
       })
       const message = await response.text()
       if (!response.ok) throw new Error(message || '重新提交失败')
       if (!isCurrentSession()) return
       if (isCurrent() && isCurrentWorkspace(mediaId, 'ai', goal, analysisMode)) {
-        sidebar.value.plan = { ...sidebar.value.plan, tasks }
+        sidebar.value.plan = { understoodGoal: goal, tasks: instructions }
         cancelPlanEdit()
         metadataRequestVersion += 1
+        sidebar.value.actions = []
         sidebar.value.trace = null
         sidebar.value.evaluation = null
         sidebar.value.feedback = null
         sidebar.value.loading = true
-        sidebar.value.statusMessage = '已按新计划重新提交，正在重新执行'
+        sidebar.value.statusMessage = targetChapter
+          ? `已提交「${targetChapter.heading}」局部修订，正在重新执行`
+          : '已提交全文修订，正在重新执行'
         sidebar.value.streamOffline = false
         sidebar.value.streamRetry = 0
       }
@@ -679,12 +703,6 @@ export function useAnalysisWorkspace({
       sidebar.value.rerunLoading
     )
       return
-    if (demoMode) {
-      sidebar.value.content += `\n\n## 追问\n${question}\n\n根据 08:42 的讲解，迭代写法使用显式栈保存待访问节点，时间复杂度仍为 O(n)，额外空间复杂度为 O(h)。`
-      if (sidebar.value.followUp.trim() === question) sidebar.value.followUp = ''
-      onAnswerAppended()
-      return
-    }
 
     const mediaId = sidebar.value.mediaId
     const analysisMode = normalizeMode(sidebar.value.analysisMode)
@@ -727,22 +745,6 @@ export function useAnalysisWorkspace({
     sidebar.value.evidenceError = ''
     sidebar.value.evidenceResults = []
     try {
-      if (demoMode) {
-        const demoResults = [
-          {
-            startMs: 522000,
-            endMs: 582000,
-            source: 'ASR+OCR',
-            snippet: '迭代遍历使用显式栈保存待访问节点，画面展示了前序遍历顺序。',
-            transcript: '迭代遍历使用显式栈保存待访问节点。',
-            ocrTexts: ['前序遍历：根节点、左子树、右子树'],
-          },
-        ]
-        if (canApply()) {
-          sidebar.value.evidenceResults = demoResults
-        }
-        return
-      }
       const params = new URLSearchParams({
         id: String(mediaId),
         query,
@@ -772,11 +774,6 @@ export function useAnalysisWorkspace({
   const sendFeedback = async (rating) => {
     const isCurrent = captureWorkspace()
     if (sidebar.value.feedbackLoading || sidebar.value.feedback === rating) return
-    if (demoMode) {
-      sidebar.value.feedback = rating
-      showMessage('演示反馈已记录')
-      return
-    }
     const mediaId = sidebar.value.mediaId
     const analysisMode = normalizeMode(sidebar.value.analysisMode)
     const goal = resolveEffectiveGoal(sidebar.value.goal, analysisMode)
@@ -847,11 +844,11 @@ export function useAnalysisWorkspace({
     selectAnalysisMode,
     submitAgent,
     startNewAnalysis,
-    showDemoResult,
     startPlanEdit,
     cancelPlanEdit,
     addPlanTask,
     removePlanTask,
+    browseHistory,
     rerunWithPlan,
     submitFollowUp,
     searchEvidence,

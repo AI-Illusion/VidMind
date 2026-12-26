@@ -10,10 +10,7 @@ export default defineConfig(({ mode }) => {
     plugins: [vue()],
     server: {
       fs: {
-        allow: [
-          searchForWorkspaceRoot(fileURLToPath(new URL('.', import.meta.url))),
-          fileURLToPath(new URL('../extension/lib/sseParser.js', import.meta.url)),
-        ],
+        allow: [searchForWorkspaceRoot(fileURLToPath(new URL('.', import.meta.url)))],
       },
       proxy: Object.fromEntries(
         ['/user', '/media', '/analysis', '/admin', '/health'].map((path) => [

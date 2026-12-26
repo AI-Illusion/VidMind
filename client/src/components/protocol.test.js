@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { consumeTaskStream } from '../../../extension/lib/sseParser.js'
+import { consumeTaskStream } from '../sseParser.js'
 
 import { readFileSync } from 'node:fs'
 test('shared task protocol handles UTF-8, heartbeat, CRLF and every byte boundary', async () => {
