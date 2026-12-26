@@ -119,4 +119,37 @@ class GuideFrameRendererTest {
             "");
     assertFalse(structuredOnly.toMarkdown().contains("## 自测题"));
   }
+
+  @Test
+  void timelineDeduplicatesRepeatedTimestampHeadingsAndUncertaintyRendersInFooterDetails() {
+    AnalysisResult duplicated =
+        new AnalysisResult(
+            "工具测评",
+            List.of(),
+            List.of(
+                new AnalysisResult.Evidence(0, "ASR", "语音开场内容", "开场概览"),
+                new AnalysisResult.Evidence(0, "OCR", "画面文字1", "开场概览"),
+                new AnalysisResult.Evidence(0, "OCR", "画面文字2", "开场概览"),
+                new AnalysisResult.Evidence(120_000, "ASR", "原生 Git 演示", "原生 Git")),
+            List.of(),
+            List.of(),
+            "## 开场概览\n\n正文内容\n\n> 待确认：演示数据仅反映录制时状态");
+
+    String markdown = duplicated.toMarkdown();
+    assertTrue(markdown.contains("展开查看：视频时间线与原始证据（4 条原始引文）"));
+    assertFalse(markdown.contains("0 条结论"));
+    String timelineSection =
+        markdown.substring(markdown.indexOf("### 关键时间线"), markdown.indexOf("### 原始时间戳证据"));
+    assertEquals(1, timelineSection.split("- \\[00:00\\] 开场概览", -1).length - 1);
+    assertEquals(1, timelineSection.split("- \\[02:00\\] 原生 Git", -1).length - 1);
+
+    var state = new com.example.server.dto.AgentState("goal", null, duplicated, "演示数据仅反映录制时状态", 3);
+    var completed = com.example.server.dto.TaskStatus.completed(state);
+    assertFalse(completed.result().startsWith("> **结果提示：**"));
+    assertFalse(completed.result().contains("> 待确认："));
+    int evidenceEnd = completed.result().indexOf("</details>");
+    int uncertaintyStart = completed.result().indexOf("<summary>展开查看：待确认说明</summary>");
+    assertTrue(uncertaintyStart > evidenceEnd);
+    assertTrue(completed.result().contains("演示数据仅反映录制时状态"));
+  }
 }

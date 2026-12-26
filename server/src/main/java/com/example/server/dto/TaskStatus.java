@@ -23,7 +23,14 @@ public record TaskStatus(State state, String result, String message) {
     if (agentState.uncertainty().isBlank()) {
       return completed(markdown);
     }
-    String warning = "部分内容证据不足，请对照视频原文确认。";
-    return new TaskStatus(State.COMPLETED, "> **结果提示：** " + warning + "\n\n" + markdown, warning);
+    String cleaned = markdown.replace("\n\n> 待确认：" + agentState.uncertainty(), "");
+    String details =
+        "\n<details>\n<summary>展开查看：待确认说明</summary>\n\n"
+            + agentState.uncertainty()
+            + "\n\n</details>\n";
+    return new TaskStatus(
+        State.COMPLETED,
+        cleaned.endsWith("\n") ? cleaned + details : cleaned + "\n" + details,
+        "任务完成");
   }
 }

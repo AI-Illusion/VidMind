@@ -110,24 +110,26 @@ public record AnalysisResult(
     }
 
     if (!conclusions.isEmpty() || !evidence.isEmpty()) {
+      String summaryStats =
+          conclusions.isEmpty()
+              ? evidence.size() + " 条原始引文"
+              : conclusions.size() + " 条结论 · " + evidence.size() + " 条原始引文";
       result
           .append("\n<details>\n<summary>展开查看：视频时间线与原始证据（")
-          .append(conclusions.size())
-          .append(" 条结论 · ")
-          .append(evidence.size())
-          .append(" 条原始引文）</summary>\n\n");
+          .append(summaryStats)
+          .append("）</summary>\n\n");
       if (!evidence.isEmpty()) {
         result.append("### 关键时间线\n");
         evidence.stream()
             .sorted(java.util.Comparator.comparingLong(Evidence::timestampMs))
-            .forEach(
+            .map(
                 item ->
-                    result
-                        .append("- [")
-                        .append(formatTime(item.timestampMs()))
-                        .append("] ")
-                        .append(item.claim().isBlank() ? item.content() : item.claim())
-                        .append('\n'));
+                    "- ["
+                        + formatTime(item.timestampMs())
+                        + "] "
+                        + (item.claim().isBlank() ? item.content() : item.claim()))
+            .distinct()
+            .forEach(line -> result.append(line).append('\n'));
         result.append('\n');
       }
       if (!conclusions.isEmpty()) {

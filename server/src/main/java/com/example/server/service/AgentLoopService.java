@@ -259,15 +259,6 @@ public class AgentLoopService {
             String title = name.equals("finish") ? field(args, "title", 180) : "视频解读";
             String warning = args.path("uncertainty").asText("");
             var output = book.render(title, context);
-            if (!warning.isBlank())
-              output =
-                  new AnalysisResult(
-                      title,
-                      List.of(),
-                      output.evidence(),
-                      List.of(),
-                      output.sections(),
-                      output.guide() + "\n\n> 待确认：" + clip(warning, 700));
             var finalPlan =
                 new AgentState.AgentPlan(
                     goal, book.blocks().stream().map(AgentNotebook.Block::heading).toList());

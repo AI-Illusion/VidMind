@@ -4,6 +4,7 @@ import com.example.server.dto.AgentFeedback;
 import com.example.server.dto.AgentState;
 import com.example.server.dto.AnalysisMode;
 import com.example.server.dto.TaskStage;
+import com.example.server.dto.TaskStatus;
 import com.example.server.dto.VideoChunk;
 import com.example.server.dto.VideoContext;
 import com.example.server.repository.AgentCheckpointRepository;
@@ -218,7 +219,7 @@ public class AgentCheckpointService {
         version,
         run == null ? java.util.UUID.randomUUID().toString() : run,
         state.result().title(),
-        state.result().toMarkdown(),
+        TaskStatus.completed(state).result(),
         mediaId);
     if (run != null)
       db.update(
