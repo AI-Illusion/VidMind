@@ -227,4 +227,95 @@ class AiServicePersistenceTest {
     assertTrue(condition.getValue().getSqlSegment().contains("transcript_text IS NULL"));
     assertTrue(condition.getValue().getSqlSegment().contains("id ="));
   }
+
+  @Test
+  void degradedContextWithoutVisualEvidenceIsNeitherCachedNorReused() throws Exception {
+    String hash = "f".repeat(64);
+    var mapper = mock(MediaFileMapper.class);
+    var first = new MediaFile();
+    first.setId(10L);
+    first.setUserId(1L);
+    first.setFilePath("first.mp4");
+    first.setContentHash(hash);
+    var second = new MediaFile();
+    second.setId(11L);
+    second.setUserId(2L);
+    second.setFilePath("second.mp4");
+    second.setContentHash(hash);
+    when(mapper.selectById(10L)).thenReturn(first);
+    when(mapper.selectById(11L)).thenReturn(second);
+
+    var mediaService = mock(MediaService.class);
+    when(mediaService.contentHash(10L)).thenReturn(hash);
+    when(mediaService.contentHash(11L)).thenReturn(hash);
+
+    var degraded =
+        new VideoContext(
+            "first.mp4",
+            "goal",
+            List.of(new VideoContext.VideoSegment(0, 60_000L, "仅语音文本", List.of(), List.of())));
+    var healthy =
+        new VideoContext(
+            "second.mp4",
+            "goal",
+            List.of(
+                new VideoContext.VideoSegment(
+                    0, 60_000L, "完整语音文本", List.of("标题 OCR"), List.of("evidence-frames/ok.jpg"))));
+
+    var videoContexts = mock(VideoContextService.class);
+    when(videoContexts.build(eq("first.mp4"), eq("goal"), any())).thenReturn(degraded);
+    when(videoContexts.build(eq("second.mp4"), eq("goal"), any())).thenReturn(healthy);
+
+    var checkpoints = mock(AgentCheckpointService.class);
+    when(checkpoints.loadContext(10L)).thenReturn(null, degraded);
+    when(checkpoints.loadContext(11L)).thenReturn(null);
+
+    var loop = mock(AgentLoopService.class);
+    var completed =
+        new AgentState(
+            "goal",
+            null,
+            new AnalysisResult("标题", List.of("要点"), List.of(), List.of(), List.of()),
+            "",
+            1);
+    when(loop.run(anyLong(), any(VideoContext.class), any())).thenReturn(completed);
+
+    var redis = mock(StringRedisTemplate.class);
+    var values = mock(org.springframework.data.redis.core.ValueOperations.class);
+    when(redis.opsForValue()).thenReturn(values);
+    var redisson = mock(RedissonClient.class);
+    var lock = mock(RLock.class);
+    when(redisson.getLock(anyString())).thenReturn(lock);
+    when(lock.tryLock(anyLong(), eq(TimeUnit.MILLISECONDS))).thenReturn(true);
+    when(lock.isHeldByCurrentThread()).thenReturn(true);
+
+    var service =
+        new AiService(
+            mapper,
+            videoContexts,
+            mock(LongVideoContextService.class),
+            loop,
+            checkpoints,
+            mock(AgentTelemetry.class),
+            mediaService,
+            mock(TaskEventService.class),
+            redisson,
+            redis,
+            mock(ModeRegistry.class));
+
+    // 1. Degraded context built for media 10 must NOT register as content owner.
+    when(values.get(anyString())).thenReturn(null);
+    service.asyncAnalyze(10L, "goal", AnalysisMode.GENERAL);
+    verify(values, never()).set(anyString(), eq("10"), any());
+
+    // 2. Even if an old Redis key points to degraded media 10, media 11 rejects reuse,
+    // deletes the stale owner key, rebuilds a healthy context, and registers itself as owner.
+    when(values.get(anyString())).thenReturn("10");
+    service.asyncAnalyze(11L, "goal", AnalysisMode.GENERAL);
+    verify(redis, atLeastOnce())
+        .delete(com.example.server.utils.AnalysisTaskKeys.contextOwner(hash));
+    verify(videoContexts).build(eq("second.mp4"), eq("goal"), any());
+    verify(values)
+        .set(eq(com.example.server.utils.AnalysisTaskKeys.contextOwner(hash)), eq("11"), any());
+  }
 }

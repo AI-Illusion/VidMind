@@ -90,6 +90,7 @@ public class AgentCheckpointService {
   }
 
   public void saveStage(Long mediaId, String goal, AnalysisMode mode, TaskStage stage) {
+    AnalysisRuns.renewCurrent();
     String key = goalKey(mediaId, goal, mode);
     checkpointRepository.writeStage(mediaId, goalCheckpoint(goal, mode, "stage"), key, stage);
     rememberGoalKey(mediaId, key);
@@ -129,6 +130,7 @@ public class AgentCheckpointService {
   }
 
   public void saveContext(Long mediaId, VideoContext context) {
+    AnalysisRuns.renewCurrent();
     VideoContext reusableContext = new VideoContext(context.source(), "", context.segments());
     checkpointRepository.write(
         mediaId,
@@ -146,6 +148,7 @@ public class AgentCheckpointService {
 
   @Transactional
   public void saveChunks(Long mediaId, List<VideoChunk> chunks) {
+    AnalysisRuns.renewCurrent();
     checkpointRepository.write(
         mediaId,
         mediaCheckpoint(chunkField),
@@ -275,6 +278,7 @@ public class AgentCheckpointService {
   }
 
   public void saveNotebook(Long id, String goal, AnalysisMode mode, AgentNotebook notebook) {
+    AnalysisRuns.renewCurrent();
     String key = goalKey(id, goal, mode);
     checkpointRepository.writeStandalone(
         id,

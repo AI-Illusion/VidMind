@@ -146,4 +146,65 @@ class AnalysisDispatchServiceTest {
         () -> f.service.lookup(media(), "goal", AnalysisMode.LEARNING, "request"));
     verify(f.runs, never()).create(anyString(), any(), any(), any());
   }
+
+  @Test
+  void analysisRunsUsesFifteenMinuteLeaseHeartbeatRenewalAndTieredRetryBackoff() throws Exception {
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var mq = mock(org.apache.rocketmq.spring.core.RocketMQTemplate.class);
+    var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+    var runs = new AnalysisRuns(db, mapper, mq, "analysis-topic");
+
+    when(db.update(contains("INTERVAL 15 MINUTE"), eq("task-k"), eq("run-1"))).thenReturn(1);
+    when(db.queryForObject(anyString(), eq(Integer.class), eq("run-1"))).thenReturn(1);
+    assertEquals(1, runs.begin("task-k", "run-1"));
+
+    runs.bind("run-1", 1);
+    try {
+      // Immediate unforced renew is throttled; forced renew updates lease.
+      AnalysisRuns.renewCurrent(false);
+      verify(db, never()).update(contains("WHERE run_id=? AND attempts=?"), eq("run-1"), eq(1));
+      AnalysisRuns.renewCurrent(true);
+      verify(db, times(1)).update(contains("INTERVAL 15 MINUTE"), eq("run-1"), eq(1));
+    } finally {
+      AnalysisRuns.clearClaim();
+    }
+
+    var unclaimedMsg = new AnalysisTaskMsg(7L, AnalysisTaskMsg.START_ANALYSIS, "h1", "g1");
+    unclaimedMsg.setRunId("r-unclaimed");
+    var claimedMsg = new AnalysisTaskMsg(8L, AnalysisTaskMsg.START_ANALYSIS, "h2", "g2");
+    claimedMsg.setRunId("r-claimed");
+    when(db.queryForList(contains("attempts")))
+        .thenReturn(
+            java.util.List.of(
+                java.util.Map.of(
+                    "run_id",
+                    "r-unclaimed",
+                    "attempts",
+                    0,
+                    "payload",
+                    mapper.writeValueAsString(unclaimedMsg)),
+                java.util.Map.of(
+                    "run_id",
+                    "r-claimed",
+                    "attempts",
+                    1,
+                    "payload",
+                    mapper.writeValueAsString(claimedMsg))));
+    when(db.update(
+            contains("INTERVAL 1 MINUTE WHERE run_id=? AND next_send<=NOW(3)"), eq("r-unclaimed")))
+        .thenReturn(1);
+    when(db.update(
+            contains("INTERVAL 5 MINUTE WHERE run_id=? AND next_send<=NOW(3)"), eq("r-claimed")))
+        .thenReturn(1);
+
+    runs.retry();
+
+    verify(db)
+        .update(
+            contains("INTERVAL 1 MINUTE WHERE run_id=? AND next_send<=NOW(3)"), eq("r-unclaimed"));
+    verify(db)
+        .update(
+            contains("INTERVAL 5 MINUTE WHERE run_id=? AND next_send<=NOW(3)"), eq("r-claimed"));
+    verify(mq, times(2)).convertAndSend(eq("analysis-topic"), any(AnalysisTaskMsg.class));
+  }
 }

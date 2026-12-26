@@ -1,8 +1,11 @@
 package com.example.server.service;
 
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import com.example.server.config.TraceScope;
 import com.example.server.dto.TranscriptSegment;
 import com.example.server.dto.VideoContext;
+import com.example.server.utils.AnalysisTaskKeys;
 import com.example.server.utils.MediaProcessRunner;
 import com.example.server.utils.MinioUtils;
 import com.example.server.utils.OcrUtils;
@@ -39,6 +42,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 
@@ -50,6 +54,7 @@ public class VideoContextService {
   private static final long SEGMENT_MS = 60_000L;
   private static final long FALLBACK_FRAME_INTERVAL_MS = 20_000L;
   private static final int DEFAULT_OCR_CONCURRENCY = 4;
+  private static final Duration OCR_PARTIAL_CACHE_TTL = Duration.ofHours(2);
   private static final Pattern PTS_TIME = Pattern.compile("pts_time:([0-9.]+)");
 
   private final SegmentedTranscriptionService transcriptionService;
@@ -61,6 +66,7 @@ public class VideoContextService {
   private final MediaWorkspaceBudget workspace;
   private final MediaProcessRunner processes;
   private final int ocrConcurrency;
+  private final StringRedisTemplate redis;
 
   public VideoContextService(
       SegmentedTranscriptionService transcriptionService,
@@ -80,7 +86,31 @@ public class VideoContextService {
         telemetry,
         workspace,
         processes,
-        DEFAULT_OCR_CONCURRENCY);
+        DEFAULT_OCR_CONCURRENCY,
+        null);
+  }
+
+  public VideoContextService(
+      SegmentedTranscriptionService transcriptionService,
+      OcrUtils ocrUtils,
+      MinioUtils minioUtils,
+      ThreadPoolTaskExecutor asrExecutor,
+      ThreadPoolTaskExecutor ocrExecutor,
+      AgentTelemetry telemetry,
+      MediaWorkspaceBudget workspace,
+      MediaProcessRunner processes,
+      int ocrConcurrency) {
+    this(
+        transcriptionService,
+        ocrUtils,
+        minioUtils,
+        asrExecutor,
+        ocrExecutor,
+        telemetry,
+        workspace,
+        processes,
+        ocrConcurrency,
+        null);
   }
 
   @Autowired
@@ -93,7 +123,8 @@ public class VideoContextService {
       AgentTelemetry telemetry,
       MediaWorkspaceBudget workspace,
       MediaProcessRunner processes,
-      @Value("${ai.ocr.concurrency:4}") int ocrConcurrency) {
+      @Value("${ai.ocr.concurrency:4}") int ocrConcurrency,
+      StringRedisTemplate redis) {
     this.workspace = workspace;
     this.transcriptionService = transcriptionService;
     this.ocrUtils = ocrUtils;
@@ -103,6 +134,7 @@ public class VideoContextService {
     this.telemetry = telemetry;
     this.processes = processes;
     this.ocrConcurrency = Math.max(1, ocrConcurrency);
+    this.redis = redis;
   }
 
   public VideoContext build(String videoPath, String userGoal) {
@@ -111,6 +143,7 @@ public class VideoContextService {
 
   public VideoContext build(String videoPath, String userGoal, String traceId) {
     String readableVideoPath = minioUtils.readableSource(videoPath);
+    String ocrCacheKey = ocrPartialCacheKey(videoPath);
     Path workDir =
         Path.of(System.getProperty("java.io.tmpdir"), "video-context-" + UUID.randomUUID());
     List<String> uploadedEvidenceFrames = new CopyOnWriteArrayList<>();
@@ -155,7 +188,8 @@ public class VideoContextService {
                       traceId,
                       uploadedEvidenceFrames,
                       durationMs,
-                      frameLimit));
+                      frameLimit,
+                      ocrCacheKey));
       try {
         BranchResult<TranscriptSegment> transcriptResult = awaitBranch(transcriptFuture, deadline);
         BranchResult<FramePart> frameResult = awaitBranch(frameFuture, deadline);
@@ -166,7 +200,8 @@ public class VideoContextService {
             transcriptResult,
             frameResult,
             uploadedEvidenceFrames,
-            durationMs);
+            durationMs,
+            ocrCacheKey);
       } catch (TimeoutException e) {
         cleanupWorkDir = cancelBranches(branchesFinished, transcriptFuture, frameFuture);
         if (remainingMillis <= branchLimitMillis)
@@ -181,7 +216,10 @@ public class VideoContextService {
         throw new IllegalStateException("VideoContext 分支执行失败", e.getCause());
       }
     } catch (Exception e) {
-      deleteEvidenceFrames(uploadedEvidenceFrames);
+      // 仅 ASR 部分分片缺失触发可重试异常时，保留已上传的 OCR 证据帧与部分缓存，避免重试重复计费。
+      if (!isIncompleteTranscript(e)) {
+        deleteEvidenceFrames(uploadedEvidenceFrames);
+      }
       if (e instanceof AgentExecutionBudget.DeadlineExceededException deadline) throw deadline;
       throw new IllegalStateException("VideoContext 构建失败", e);
     } finally {
@@ -240,7 +278,8 @@ public class VideoContextService {
       BranchResult<TranscriptSegment> transcriptResult,
       BranchResult<FramePart> frameResult,
       List<String> uploadedEvidenceFrames,
-      long durationMs) {
+      long durationMs,
+      String ocrCacheKey) {
     if (transcriptResult.error()
         instanceof SegmentedTranscriptionService.IncompleteTranscript partial) throw partial;
     if (transcriptResult.failed() && frameResult.failed()) {
@@ -268,6 +307,9 @@ public class VideoContextService {
                     || !s.ocrTexts().isEmpty()
                     || !s.evidenceFrames().isEmpty()))
       throw new IllegalStateException("视频未解析出有效语音或画面文字");
+    if (!frameResult.failed()) {
+      deleteOcrPartialCache(ocrCacheKey, traceId);
+    }
     return new VideoContext(videoPath, userGoal, segments);
   }
 
@@ -350,7 +392,8 @@ public class VideoContextService {
       String traceId,
       List<String> uploadedEvidenceFrames,
       long durationMs,
-      int frameLimit)
+      int frameLimit,
+      String ocrCacheKey)
       throws Exception {
     Files.createDirectories(frameDir);
     List<Long> timestamps = new ArrayList<>();
@@ -385,7 +428,8 @@ public class VideoContextService {
       frameFiles = paths.filter(Files::isRegularFile).sorted().toList();
     }
 
-    return processKeyFrames(frameFiles, timestamps, traceId, uploadedEvidenceFrames, durationMs);
+    return processKeyFrames(
+        frameFiles, timestamps, traceId, uploadedEvidenceFrames, durationMs, ocrCacheKey);
   }
 
   List<FramePart> processKeyFrames(
@@ -394,6 +438,18 @@ public class VideoContextService {
       String traceId,
       List<String> uploadedEvidenceFrames,
       long durationMs)
+      throws Exception {
+    return processKeyFrames(
+        frameFiles, timestamps, traceId, uploadedEvidenceFrames, durationMs, null);
+  }
+
+  List<FramePart> processKeyFrames(
+      List<Path> frameFiles,
+      List<Long> timestamps,
+      String traceId,
+      List<String> uploadedEvidenceFrames,
+      long durationMs,
+      String ocrCacheKey)
       throws Exception {
     long batchStarted = System.nanoTime();
     // Pass 1: fast local dHash deduplication preserves chronological order and drops identical
@@ -415,7 +471,7 @@ public class VideoContextService {
         telemetry.increment(traceId, "estimatedFrameTimestamps", 1);
         timestampMs = estimateTimestamp(timestamps, i, durationMs);
       }
-      candidates.add(new CandidateFrame(i, frameFile, timestampMs));
+      candidates.add(new CandidateFrame(i, frameFile, timestampMs, imageHash));
     }
     if (deduplicated > 0) telemetry.increment(traceId, "ocrFramesDeduplicated", deduplicated);
     if (candidates.isEmpty()) return List.of();
@@ -428,9 +484,9 @@ public class VideoContextService {
             : 1;
     List<FrameOutcome> outcomes =
         effectiveConcurrency <= 1
-            ? recognizeFramesSequentially(candidates, traceId, uploadedEvidenceFrames)
+            ? recognizeFramesSequentially(candidates, traceId, uploadedEvidenceFrames, ocrCacheKey)
             : recognizeFramesConcurrently(
-                candidates, traceId, uploadedEvidenceFrames, effectiveConcurrency);
+                candidates, traceId, uploadedEvidenceFrames, effectiveConcurrency, ocrCacheKey);
 
     List<FramePart> result = new ArrayList<>();
     int failedFrames = 0;
@@ -458,12 +514,16 @@ public class VideoContextService {
   }
 
   private List<FrameOutcome> recognizeFramesSequentially(
-      List<CandidateFrame> candidates, String traceId, List<String> uploadedEvidenceFrames)
+      List<CandidateFrame> candidates,
+      String traceId,
+      List<String> uploadedEvidenceFrames,
+      String ocrCacheKey)
       throws Exception {
     List<FrameOutcome> outcomes = new ArrayList<>(candidates.size());
     for (CandidateFrame candidate : candidates) {
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException("OCR interrupted");
-      FrameOutcome outcome = recognizeAndUploadFrame(candidate, traceId, uploadedEvidenceFrames);
+      FrameOutcome outcome =
+          recognizeAndUploadFrame(candidate, traceId, uploadedEvidenceFrames, ocrCacheKey);
       if (outcome.fatalError() != null) throw outcome.fatalError();
       outcomes.add(outcome);
     }
@@ -474,7 +534,8 @@ public class VideoContextService {
       List<CandidateFrame> candidates,
       String traceId,
       List<String> uploadedEvidenceFrames,
-      int effectiveConcurrency)
+      int effectiveConcurrency,
+      String ocrCacheKey)
       throws Exception {
     Long deadlineNanos = AgentExecutionBudget.captureDeadlineNanos();
     String traceparent = TraceScope.current();
@@ -494,7 +555,8 @@ public class VideoContextService {
                       throw new InterruptedException("OCR interrupted");
                     }
                     FrameOutcome outcome =
-                        recognizeAndUploadFrame(candidate, traceId, uploadedEvidenceFrames);
+                        recognizeAndUploadFrame(
+                            candidate, traceId, uploadedEvidenceFrames, ocrCacheKey);
                     if (outcome.fatalError() != null) aborted.set(true);
                     return outcome;
                   } finally {
@@ -532,8 +594,27 @@ public class VideoContextService {
   }
 
   private FrameOutcome recognizeAndUploadFrame(
-      CandidateFrame candidate, String traceId, List<String> uploadedEvidenceFrames)
+      CandidateFrame candidate,
+      String traceId,
+      List<String> uploadedEvidenceFrames,
+      String ocrCacheKey)
       throws InterruptedException {
+    String field = candidate.index() + ":" + Long.toHexString(candidate.imageHash());
+    CachedFrame cached = readOcrPartialCache(ocrCacheKey, field, traceId);
+    if (cached != null) {
+      telemetry.increment(traceId, "ocrCacheHits", 1);
+      String frameUrl = cached.frameUrl();
+      if (isReusableUploadedFrame(frameUrl)) {
+        uploadedEvidenceFrames.add(frameUrl);
+        return new FrameOutcome(
+            new FramePart(candidate.timestampMs(), cached.ocrText(), frameUrl), false, null);
+      }
+      String reuploaded = uploadEvidenceFrame(candidate, traceId, uploadedEvidenceFrames);
+      writeOcrPartialCache(ocrCacheKey, field, cached.ocrText(), reuploaded, traceId);
+      return new FrameOutcome(
+          new FramePart(candidate.timestampMs(), cached.ocrText(), reuploaded), false, null);
+    }
+
     String ocrText;
     try {
       telemetry.increment(traceId, "ocrCalls", 1);
@@ -550,14 +631,21 @@ public class VideoContextService {
           e);
       return new FrameOutcome(null, true, null);
     }
-    String frameUrl;
+    String frameUrl = uploadEvidenceFrame(candidate, traceId, uploadedEvidenceFrames);
+    writeOcrPartialCache(ocrCacheKey, field, ocrText == null ? "" : ocrText, frameUrl, traceId);
+    return new FrameOutcome(new FramePart(candidate.timestampMs(), ocrText, frameUrl), false, null);
+  }
+
+  private String uploadEvidenceFrame(
+      CandidateFrame candidate, String traceId, List<String> uploadedEvidenceFrames) {
     try {
-      frameUrl =
+      String frameUrl =
           minioUtils.uploadLocalFile(
               candidate.file().toFile(),
               candidate.file().getFileName().toString(),
               EVIDENCE_OBJECT_PREFIX);
       uploadedEvidenceFrames.add(frameUrl);
+      return frameUrl;
     } catch (Exception e) {
       telemetry.increment(traceId, "frameUploadFailures", 1);
       log.warn(
@@ -565,9 +653,72 @@ public class VideoContextService {
           candidate.file().getFileName(),
           candidate.timestampMs(),
           e);
-      frameUrl = "#timestampMs=" + candidate.timestampMs();
+      return "#timestampMs=" + candidate.timestampMs();
     }
-    return new FrameOutcome(new FramePart(candidate.timestampMs(), ocrText, frameUrl), false, null);
+  }
+
+  private boolean isReusableUploadedFrame(String frameUrl) {
+    if (frameUrl == null || frameUrl.isBlank() || frameUrl.startsWith("#")) return false;
+    if (!minioUtils.isManagedFile(frameUrl, EVIDENCE_OBJECT_PREFIX)) return false;
+    try {
+      return minioUtils.objectExists(frameUrl);
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  String ocrPartialCacheKey(String videoPath) {
+    if (videoPath == null || videoPath.isBlank()) return null;
+    String provider = ocrUtils != null && ocrUtils.isCloudEnabled() ? "cloud" : "local";
+    return "ocr:partial:"
+        + AnalysisTaskKeys.goalDigest(provider + "|" + videoPath.split("[?]", 2)[0]);
+  }
+
+  private CachedFrame readOcrPartialCache(String cacheKey, String field, String traceId) {
+    if (redis == null || cacheKey == null) return null;
+    try {
+      Object raw = redis.opsForHash().get(cacheKey, field);
+      if (!(raw instanceof String value) || value.isBlank()) return null;
+      JSONObject json = JSON.parseObject(value);
+      if (json == null) return null;
+      return new CachedFrame(json.getString("ocrText"), json.getString("frameUrl"));
+    } catch (RuntimeException unavailable) {
+      telemetry.increment(traceId, "ocrCacheErrors", 1);
+      return null;
+    }
+  }
+
+  private void writeOcrPartialCache(
+      String cacheKey, String field, String ocrText, String frameUrl, String traceId) {
+    if (redis == null || cacheKey == null) return;
+    try {
+      JSONObject payload = new JSONObject();
+      payload.put("ocrText", ocrText == null ? "" : ocrText);
+      payload.put("frameUrl", frameUrl == null ? "" : frameUrl);
+      redis.opsForHash().put(cacheKey, field, payload.toJSONString());
+      redis.expire(cacheKey, OCR_PARTIAL_CACHE_TTL);
+    } catch (RuntimeException unavailable) {
+      telemetry.increment(traceId, "ocrCacheErrors", 1);
+    }
+  }
+
+  private void deleteOcrPartialCache(String cacheKey, String traceId) {
+    if (redis == null || cacheKey == null) return;
+    try {
+      redis.delete(cacheKey);
+    } catch (RuntimeException unavailable) {
+      telemetry.increment(traceId, "ocrCacheErrors", 1);
+    }
+  }
+
+  private static boolean isIncompleteTranscript(Throwable error) {
+    Throwable current = error;
+    for (int depth = 0; current != null && depth < 8; depth++) {
+      if (current instanceof SegmentedTranscriptionService.IncompleteTranscript) return true;
+      if (current.getCause() == current) break;
+      current = current.getCause();
+    }
+    return false;
   }
 
   private void cancelAll(List<? extends Future<?>> futures) {
@@ -673,7 +824,9 @@ public class VideoContextService {
 
   record FramePart(long timestampMs, String ocrText, String frameName) {}
 
-  private record CandidateFrame(int index, Path file, long timestampMs) {}
+  private record CachedFrame(String ocrText, String frameUrl) {}
+
+  private record CandidateFrame(int index, Path file, long timestampMs, long imageHash) {}
 
   private record FrameOutcome(FramePart part, boolean failed, RuntimeException fatalError) {}
 

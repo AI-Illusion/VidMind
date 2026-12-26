@@ -101,7 +101,7 @@ public class DeepSeekUtils {
       @Value("${ai.deepseek.input-price-per-million:0}") double inputPricePerMillion,
       @Value("${ai.deepseek.output-price-per-million:0}") double outputPricePerMillion,
       @Value("${agent.budget.max-estimated-cost:0}") double maxEstimatedCost,
-      @Value("${agent.budget.max-estimated-tokens:600000}") long maxTokens,
+      @Value("${agent.budget.max-estimated-tokens:800000}") long maxTokens,
       @Value("${ai.deepseek.max-output-tokens:32768}") int maxOutputTokens,
       @Value("${ai.deepseek.reasoning-effort:}") String reasoningEffort,
       AgentTelemetry telemetry,

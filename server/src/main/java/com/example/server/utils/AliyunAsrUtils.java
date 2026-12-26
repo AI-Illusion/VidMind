@@ -8,7 +8,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
@@ -17,6 +20,7 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -24,11 +28,18 @@ import org.springframework.stereotype.Component;
 public class AliyunAsrUtils {
 
   private static final Logger log = LoggerFactory.getLogger(AliyunAsrUtils.class);
-  private static final int MAX_ATTEMPTS = 3;
+  private static final int MAX_ATTEMPTS = 5;
+  private static final int DEFAULT_MAX_CONCURRENCY = 4;
+  private static final long DEFAULT_BASE_RETRY_DELAY_MS = 1_000L;
+  private static final long MAX_RETRY_WAIT_MS = 20_000L;
+  private static final long MAX_RETRY_AFTER_MS = 60_000L;
 
   private final String apiKey;
   private final String transcriptionUrl;
   private final String model;
+  private final Semaphore permits;
+  private final long baseRetryDelayMs;
+  private final AtomicLong rateLimitUntilNanos = new AtomicLong();
   private final OkHttpClient client = buildClient();
 
   private static OkHttpClient buildClient() {
@@ -45,13 +56,30 @@ public class AliyunAsrUtils {
         .build();
   }
 
+  public AliyunAsrUtils(String apiKey, String transcriptionUrl, String model) {
+    this(apiKey, transcriptionUrl, model, DEFAULT_MAX_CONCURRENCY, DEFAULT_BASE_RETRY_DELAY_MS);
+  }
+
+  @Autowired
   public AliyunAsrUtils(
       @Value("${ai.asr.api-key}") String apiKey,
       @Value("${ai.asr.url}") String transcriptionUrl,
-      @Value("${ai.asr.model}") String model) {
+      @Value("${ai.asr.model}") String model,
+      @Value("${ai.asr.concurrency:4}") int maxConcurrency) {
+    this(apiKey, transcriptionUrl, model, maxConcurrency, DEFAULT_BASE_RETRY_DELAY_MS);
+  }
+
+  AliyunAsrUtils(
+      String apiKey,
+      String transcriptionUrl,
+      String model,
+      int maxConcurrency,
+      long baseRetryDelayMs) {
     this.apiKey = apiKey;
     this.transcriptionUrl = transcriptionUrl;
     this.model = model;
+    this.permits = new Semaphore(Math.max(1, maxConcurrency), true);
+    this.baseRetryDelayMs = Math.max(0L, baseRetryDelayMs);
   }
 
   public String audioToText(String filePath) {
@@ -69,9 +97,10 @@ public class AliyunAsrUtils {
     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, budgetMs));
     for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       try {
+        waitForRateLimitCooldown(deadline);
         if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadline)
           throw new IllegalStateException("ASR 已中断或超时");
-        String text = execute(file, deadline);
+        String text = executeWithPermit(file, deadline);
         if (isChatCompletionsEndpoint()) {
           return text == null ? "" : text.trim();
         }
@@ -79,11 +108,32 @@ public class AliyunAsrUtils {
         return text.trim();
       } catch (IOException e) {
         lastError = e;
+        if (e instanceof RetryableAsrException retryable && retryable.statusCode == 429) {
+          recordRateLimitCooldown(attempt, retryable.retryAfter);
+        }
         log.warn("asr_attempt_failed attempt={} file={}", attempt + 1, file.getName(), e);
-        if (attempt < MAX_ATTEMPTS - 1) waitBeforeRetry(attempt, deadline);
+        if (attempt < MAX_ATTEMPTS - 1) waitBeforeRetry(attempt, e, deadline);
       }
     }
     throw new IllegalStateException("ASR 调用失败，已达到最大重试次数", lastError);
+  }
+
+  private String executeWithPermit(File file, long deadline) throws IOException {
+    long remainingNanos = deadline - System.nanoTime();
+    if (remainingNanos <= 0) throw new IllegalStateException("ASR 已超时");
+    boolean acquired;
+    try {
+      acquired = permits.tryAcquire(remainingNanos, TimeUnit.NANOSECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("ASR 等待并发槽位被中断", e);
+    }
+    if (!acquired) throw new IllegalStateException("ASR 等待并发槽位超时");
+    try {
+      return execute(file, deadline);
+    } finally {
+      permits.release();
+    }
   }
 
   private String execute(File file, long deadline) throws IOException {
@@ -190,7 +240,7 @@ public class AliyunAsrUtils {
       return json.getString("text");
     }
     if (response.code() == 429 || response.code() >= 500) {
-      throw new RetryableAsrException("ASR transient HTTP " + response.code());
+      throw new RetryableAsrException(response.code(), response.header("Retry-After"));
     }
     // 非 429/5xx 的失败源于请求本身（参数、鉴权、音频格式不支持），重投多少次都不会变好。
     // 用 IllegalArgumentException 让上层能识别为「不可重试」，避免整条流水线空转重试。
@@ -226,11 +276,69 @@ public class AliyunAsrUtils {
     return "";
   }
 
-  private void waitBeforeRetry(int attempt, long deadline) {
-    if (deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(1000L << attempt))
-      throw new IllegalStateException("ASR 重试超时");
+  static long retryAfterMillis(String value) {
+    if (value == null || value.isBlank()) return 0L;
     try {
-      Thread.sleep(1_000L << attempt);
+      return Math.max(0L, Math.multiplyExact(Long.parseLong(value.trim()), 1000L));
+    } catch (NumberFormatException | ArithmeticException ignored) {
+      try {
+        var at =
+            java.time.ZonedDateTime.parse(
+                value.trim(), java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+        return Math.max(0L, at.toInstant().toEpochMilli() - System.currentTimeMillis());
+      } catch (java.time.DateTimeException invalid) {
+        return 0L;
+      }
+    }
+  }
+
+  private void recordRateLimitCooldown(int attempt, String retryAfter) {
+    long requested = retryAfterMillis(retryAfter);
+    long fallback =
+        baseRetryDelayMs <= 0L
+            ? 0L
+            : Math.min(MAX_RETRY_WAIT_MS, baseRetryDelayMs << Math.min(attempt, 3));
+    long cooldownMs = Math.min(MAX_RETRY_WAIT_MS, Math.max(requested, fallback));
+    if (cooldownMs <= 0L) return;
+    long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cooldownMs);
+    rateLimitUntilNanos.accumulateAndGet(until, Math::max);
+  }
+
+  private void waitForRateLimitCooldown(long deadline) {
+    long now = System.nanoTime();
+    long until = rateLimitUntilNanos.get();
+    long waitNanos = until - now;
+    if (waitNanos <= 0L) return;
+    if (deadline - now <= waitNanos) throw new IllegalStateException("ASR 限流退避超时");
+    long waitMs = TimeUnit.NANOSECONDS.toMillis(waitNanos);
+    if (waitMs <= 0L) return;
+    try {
+      Thread.sleep(waitMs);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("ASR cooldown interrupted", e);
+    }
+  }
+
+  private void waitBeforeRetry(int attempt, IOException error, long deadline) {
+    long requested = error instanceof RetryableAsrException r ? retryAfterMillis(r.retryAfter) : 0L;
+    if (requested > MAX_RETRY_AFTER_MS) {
+      throw new IllegalStateException("ASR 服务要求稍后重试", error);
+    }
+    long backoff =
+        baseRetryDelayMs <= 0L
+            ? 0L
+            : Math.min(MAX_RETRY_WAIT_MS, baseRetryDelayMs << Math.min(attempt, 4));
+    long jitter =
+        baseRetryDelayMs <= 0L
+            ? 0L
+            : ThreadLocalRandom.current().nextLong(Math.max(1L, baseRetryDelayMs / 2));
+    long waitMs = Math.max(requested, backoff + jitter);
+    if (waitMs <= 0L) return;
+    if (deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(waitMs))
+      throw new IllegalStateException("ASR 重试超时", error);
+    try {
+      Thread.sleep(waitMs);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IllegalStateException("ASR retry interrupted", e);
@@ -238,8 +346,13 @@ public class AliyunAsrUtils {
   }
 
   private static class RetryableAsrException extends IOException {
-    private RetryableAsrException(String message) {
-      super(message);
+    private final int statusCode;
+    private final String retryAfter;
+
+    private RetryableAsrException(int statusCode, String retryAfter) {
+      super("ASR transient HTTP " + statusCode);
+      this.statusCode = statusCode;
+      this.retryAfter = retryAfter;
     }
   }
 }

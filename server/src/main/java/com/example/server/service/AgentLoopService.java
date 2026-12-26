@@ -30,6 +30,8 @@ public class AgentLoopService {
   private final int maxActions;
   private final long maxDurationMs, maxEstimatedTokens;
   private final double maxEstimatedCost;
+  private static final ToolSpecification FINISH_TOOL =
+      tool("finish", "发布已写章节。uncertainty写未解决的问题，没有则为空串", "title", "uncertainty");
   private static final List<ToolSpecification> TOOLS =
       List.of(
           tool("getVideoOverview", "按页读取全片主题目录，每页10条，page从0开始", "page"),
@@ -55,7 +57,7 @@ public class AgentLoopService {
               "heading",
               "body",
               "starts"),
-          tool("finish", "发布已写章节。uncertainty写未解决的问题，没有则为空串", "title", "uncertainty"));
+          FINISH_TOOL);
 
   private static ToolSpecification tool(String name, String description, String... fields) {
     var schema = JsonObjectSchema.builder();
@@ -76,7 +78,7 @@ public class AgentLoopService {
       TaskEventService events,
       @Value("${agent.budget.max-actions:60}") int actions,
       @Value("${agent.budget.max-duration-ms:120000}") long duration,
-      @Value("${agent.budget.max-estimated-tokens:600000}") long tokens,
+      @Value("${agent.budget.max-estimated-tokens:800000}") long tokens,
       @Value("${agent.budget.max-estimated-cost:0}") double cost) {
     this.model = model;
     this.retrieval = retrieval;
@@ -144,6 +146,20 @@ public class AgentLoopService {
     int repeated = 0;
     while (runSteps < budget) {
       checkBudget(started, "决策");
+      int remaining = budget - runSteps;
+      boolean canFinishNow =
+          !book.blocks().isEmpty()
+              && (book.target() == null || book.findings().contains("updated:" + book.target()));
+      List<ToolSpecification> stepTools =
+          remaining == 1 && canFinishNow ? List.of(FINISH_TOOL) : availableTools;
+      String wrapUpNotice = "";
+      if (canFinishNow && remaining == 1) {
+        wrapUpNotice = "\n【最后一步】剩余行动次数仅剩 1 次，必须立即调用 finish 发布已写章节，不要再继续检索或写作。";
+      } else if (canFinishNow && remaining <= 3) {
+        wrapUpNotice = "\n【即将达到步数上限】请尽快完成当前收尾并调用 finish 发布，避免行动预算耗尽导致未发布。";
+      } else if (remaining <= 3 && book.blocks().isEmpty()) {
+        wrapUpNotice = "\n【即将达到步数上限】尚未写入正文，请尽快 writeSection 并 finish 或直接输出完整回答。";
+      }
       String scope = book.target() == null ? "全部" : "只能修订 " + book.target();
       long available = maxEstimatedTokens - telemetry.currentUsage().estimatedTokens();
       int window = (int) Math.clamp(available / 4, 800L, 6500L);
@@ -170,8 +186,9 @@ public class AgentLoopService {
               + "\n最近工具反馈 "
               + history.substring(Math.max(0, history.length() - window))
               + "\n剩余行动次数（含提交） "
-              + (budget - runSteps);
-      var action = model.decide(instruction, observation, availableTools);
+              + remaining
+              + wrapUpNotice;
+      var action = model.decide(instruction, observation, stepTools);
       checkBudget(started, "模型");
       String name = action.name();
       JsonNode args =

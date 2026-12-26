@@ -278,4 +278,147 @@ class PreprocessingConcurrencyTest {
     }
     ImageIO.write(image, "png", path.toFile());
   }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void ocrPartialCacheReusesTextAndExistingFramesAcrossRetriesWithoutRebillingCloudOcr()
+      throws Exception {
+    List<Path> frames = new ArrayList<>();
+    List<Long> timestamps = new ArrayList<>();
+    for (int i = 0; i < 2; i++) {
+      Path image = tempDir.resolve(String.format("cached_%02d.png", i));
+      writeDistinctImage(image, i);
+      frames.add(image);
+      timestamps.add(i * 20_000L);
+    }
+
+    var redis = mock(StringRedisTemplate.class);
+    org.springframework.data.redis.core.HashOperations<String, Object, Object> hashes =
+        mock(org.springframework.data.redis.core.HashOperations.class);
+    when(redis.opsForHash()).thenReturn(hashes);
+    java.util.Map<Object, Object> cache = new java.util.concurrent.ConcurrentHashMap<>();
+    doAnswer(
+            c -> {
+              cache.put(c.getArgument(1), c.getArgument(2));
+              return null;
+            })
+        .when(hashes)
+        .put(any(), any(), any());
+    when(hashes.get(any(), any())).thenAnswer(c -> cache.get(c.getArgument(1)));
+
+    OcrUtils ocr = mock(OcrUtils.class);
+    when(ocr.isCloudEnabled()).thenReturn(true);
+    when(ocr.recognize(any(File.class)))
+        .thenAnswer(call -> "OCR-" + call.getArgument(0, File.class).getName());
+
+    MinioUtils minio = mock(MinioUtils.class);
+    when(minio.uploadLocalFile(any(File.class), anyString(), anyString()))
+        .thenAnswer(call -> "evidence-frames/" + call.getArgument(1, String.class));
+    when(minio.isManagedFile(anyString(), eq("evidence-frames"))).thenReturn(true);
+    when(minio.objectExists(anyString())).thenReturn(true);
+
+    var service =
+        new VideoContextService(
+            mock(SegmentedTranscriptionService.class),
+            ocr,
+            minio,
+            mock(ThreadPoolTaskExecutor.class),
+            mock(ThreadPoolTaskExecutor.class),
+            mock(AgentTelemetry.class),
+            new MediaWorkspaceBudget(0, 100),
+            mock(MediaProcessRunner.class),
+            2,
+            redis);
+
+    String cacheKey = service.ocrPartialCacheKey("video.mp4?sig=1");
+    assertEquals(cacheKey, service.ocrPartialCacheKey("video.mp4?sig=2"));
+
+    var first =
+        service.processKeyFrames(
+            frames, timestamps, "t1", new CopyOnWriteArrayList<>(), 120_000L, cacheKey);
+    assertEquals(2, first.size());
+    verify(ocr, times(2)).recognize(any(File.class));
+    verify(minio, times(2)).uploadLocalFile(any(File.class), anyString(), anyString());
+
+    // Retry while MinIO frames still exist: 0 additional OCR calls and 0 re-uploads.
+    var second =
+        service.processKeyFrames(
+            frames, timestamps, "t2", new CopyOnWriteArrayList<>(), 120_000L, cacheKey);
+    assertEquals(first, second);
+    verify(ocr, times(2)).recognize(any(File.class));
+    verify(minio, times(2)).uploadLocalFile(any(File.class), anyString(), anyString());
+
+    // Retry if MinIO frames disappeared: still 0 additional OCR calls, only re-uploads frames.
+    when(minio.objectExists(anyString())).thenReturn(false);
+    var third =
+        service.processKeyFrames(
+            frames, timestamps, "t3", new CopyOnWriteArrayList<>(), 120_000L, cacheKey);
+    assertEquals(2, third.size());
+    verify(ocr, times(2)).recognize(any(File.class));
+    verify(minio, times(4)).uploadLocalFile(any(File.class), anyString(), anyString());
+  }
+
+  @Test
+  void incompleteTranscriptPreservesUploadedEvidenceFramesForRetry() throws Exception {
+    var transcription = mock(SegmentedTranscriptionService.class);
+    when(transcription.transcribe(anyString(), any(), any()))
+        .thenThrow(
+            new SegmentedTranscriptionService.IncompleteTranscript(
+                List.of(1L), List.of(), new IllegalStateException("429")));
+
+    OcrUtils ocr = mock(OcrUtils.class);
+    when(ocr.isCloudEnabled()).thenReturn(true);
+    when(ocr.recognize(any(File.class))).thenReturn("PPT 标题");
+
+    MinioUtils minio = mock(MinioUtils.class);
+    when(minio.readableSource("video.mp4")).thenReturn("http://minio/video.mp4?sig=1");
+    when(minio.uploadLocalFile(any(File.class), anyString(), eq("evidence-frames")))
+        .thenReturn("evidence-frames/frame_000001.jpg");
+    when(minio.isManagedFile("evidence-frames/frame_000001.jpg", "evidence-frames"))
+        .thenReturn(true);
+
+    MediaProcessRunner processes = mock(MediaProcessRunner.class);
+    when(processes.probe("http://minio/video.mp4?sig=1"))
+        .thenReturn(new MediaProcessRunner.Metadata(60_000L, true));
+    doAnswer(
+            invocation -> {
+              @SuppressWarnings("unchecked")
+              List<String> cmd = invocation.getArgument(0, List.class);
+              String outputTemplate = cmd.getLast();
+              Path frameFile = Path.of(outputTemplate.replace("%06d", "000001"));
+              writeDistinctImage(frameFile, 0);
+              return null;
+            })
+        .when(processes)
+        .ffmpeg(anyList(), any(), any());
+
+    ThreadPoolTaskExecutor directExecutor = mock(ThreadPoolTaskExecutor.class);
+    doAnswer(
+            invocation -> {
+              invocation.getArgument(0, Runnable.class).run();
+              return null;
+            })
+        .when(directExecutor)
+        .execute(any(Runnable.class));
+
+    var service =
+        new VideoContextService(
+            transcription,
+            ocr,
+            minio,
+            directExecutor,
+            directExecutor,
+            mock(AgentTelemetry.class),
+            new MediaWorkspaceBudget(0, 100),
+            processes,
+            2,
+            null);
+
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class, () -> service.build("video.mp4", "总结", "trace-partial"));
+    assertInstanceOf(SegmentedTranscriptionService.IncompleteTranscript.class, thrown.getCause());
+    verify(minio).uploadLocalFile(any(File.class), anyString(), eq("evidence-frames"));
+    verify(minio, never()).removeFile(anyString());
+  }
 }

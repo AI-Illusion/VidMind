@@ -12,12 +12,15 @@ import com.example.server.utils.DeepSeekUtils;
 import com.example.server.utils.EmbeddingUtils;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -36,9 +39,12 @@ public class CrossVideoKnowledgeService {
   private static final Logger log = LoggerFactory.getLogger(CrossVideoKnowledgeService.class);
   private static final int MAX_VIDEOS_PER_QUERY = 50;
   private static final int MAX_TOP_CHUNKS = 6;
+  private static final int MAX_DYNAMIC_CHUNKS = 16;
   private static final int MAX_CHUNKS_PER_VIDEO = 3;
   private static final int MAX_HITS = 8;
+  private static final int MAX_DYNAMIC_HITS = 16;
   private static final int MAX_HITS_PER_VIDEO = 4;
+  private static final int MAX_QDRANT_HITS = 64;
   private static final int MAX_SNIPPET_LENGTH = 180;
   private static final int MAX_EVIDENCE_CHARS = 12_000;
   private static final long INTERACTIVE_BUDGET_MS = 120_000L;
@@ -141,7 +147,16 @@ public class CrossVideoKnowledgeService {
     VideoRetrievalIntent intent = retrievalIntent(query);
     List<Double> queryEmbedding = embed(intent.semanticQuery());
     List<Long> indexedIds = List.copyOf(indexed.keySet());
-    Map<String, Double> qdrantScores = queryQdrantAcrossMedia(indexedIds, queryEmbedding);
+    int videoCount = indexed.size();
+    int chunkLimit =
+        videoCount >= 2
+            ? Math.max(MAX_TOP_CHUNKS, Math.min(videoCount * 2, MAX_DYNAMIC_CHUNKS))
+            : MAX_TOP_CHUNKS;
+    int hitLimit =
+        videoCount >= 2 ? Math.max(MAX_HITS, Math.min(videoCount * 2, MAX_DYNAMIC_HITS)) : MAX_HITS;
+    int qdrantLimit = Math.min(MAX_QDRANT_HITS, Math.max(chunkLimit * 4, videoCount * 6));
+    Map<String, Double> qdrantScores =
+        queryQdrantAcrossMedia(indexedIds, queryEmbedding, qdrantLimit);
 
     record Candidate(MediaFile media, VideoChunk chunk) {}
     var pool =
@@ -164,7 +179,7 @@ public class CrossVideoKnowledgeService {
 
     List<ScoredVideoChunk> topChunks =
         selectDiverseChunks(
-            allScoredChunks, indexed.size() >= 2 ? MAX_CHUNKS_PER_VIDEO : MAX_TOP_CHUNKS);
+            allScoredChunks, chunkLimit, videoCount >= 2 ? MAX_CHUNKS_PER_VIDEO : chunkLimit);
 
     Map<String, ScoredCrossSegment> dedupedSegments = new LinkedHashMap<>();
     for (ScoredVideoChunk scoredChunk : topChunks) {
@@ -192,7 +207,7 @@ public class CrossVideoKnowledgeService {
             .toList();
 
     List<CrossVideoHit> hits =
-        selectDiverseHits(rankedSegments, indexed.size() >= 2 ? MAX_HITS_PER_VIDEO : MAX_HITS)
+        selectDiverseHits(rankedSegments, hitLimit, videoCount >= 2 ? MAX_HITS_PER_VIDEO : hitLimit)
             .stream()
             .map(this::toHit)
             .toList();
@@ -220,12 +235,12 @@ public class CrossVideoKnowledgeService {
   }
 
   private Map<String, Double> queryQdrantAcrossMedia(
-      List<Long> mediaIds, List<Double> queryEmbedding) {
+      List<Long> mediaIds, List<Double> queryEmbedding, int limit) {
     Map<String, Double> scores = new LinkedHashMap<>();
     if (mediaIds.isEmpty() || queryEmbedding.isEmpty()) return scores;
     try {
       vectorStore
-          .searchAcrossMedia(mediaIds, queryEmbedding, MAX_TOP_CHUNKS * 4)
+          .searchAcrossMedia(mediaIds, queryEmbedding, limit)
           .forEach(
               hit ->
                   scores.merge(
@@ -238,31 +253,58 @@ public class CrossVideoKnowledgeService {
   }
 
   private List<ScoredVideoChunk> selectDiverseChunks(
-      List<ScoredVideoChunk> sorted, int perVideoCap) {
-    List<ScoredVideoChunk> selected = new ArrayList<>(MAX_TOP_CHUNKS);
+      List<ScoredVideoChunk> sorted, int totalLimit, int perVideoCap) {
+    List<ScoredVideoChunk> selected = new ArrayList<>(totalLimit);
     Map<Long, Integer> perVideoCount = new LinkedHashMap<>();
+    Set<ScoredVideoChunk> chosen = Collections.newSetFromMap(new IdentityHashMap<>());
+    // 第一轮：按分数降序为每个有正向命中的视频保底 1 个最高分分块，避免前 1-2 个视频占满配额。
     for (ScoredVideoChunk candidate : sorted) {
-      if (selected.size() >= MAX_TOP_CHUNKS) break;
+      if (selected.size() >= totalLimit) break;
+      if (candidate.score() <= 0) continue;
+      Long mediaId = candidate.media().getId();
+      if (perVideoCount.containsKey(mediaId)) continue;
+      perVideoCount.put(mediaId, 1);
+      selected.add(candidate);
+      chosen.add(candidate);
+    }
+    // 第二轮：按全局相关度降序补足剩余槽位，单视频不超过 perVideoCap。
+    for (ScoredVideoChunk candidate : sorted) {
+      if (selected.size() >= totalLimit) break;
+      if (chosen.contains(candidate)) continue;
       Long mediaId = candidate.media().getId();
       int count = perVideoCount.getOrDefault(mediaId, 0);
       if (count >= perVideoCap) continue;
       perVideoCount.put(mediaId, count + 1);
       selected.add(candidate);
+      chosen.add(candidate);
     }
     return selected;
   }
 
   private List<ScoredCrossSegment> selectDiverseHits(
-      List<ScoredCrossSegment> sorted, int perVideoCap) {
-    List<ScoredCrossSegment> selected = new ArrayList<>(MAX_HITS);
+      List<ScoredCrossSegment> sorted, int totalLimit, int perVideoCap) {
+    List<ScoredCrossSegment> selected = new ArrayList<>(totalLimit);
     Map<Long, Integer> perVideoCount = new LinkedHashMap<>();
+    Set<ScoredCrossSegment> chosen = Collections.newSetFromMap(new IdentityHashMap<>());
+    // 第一轮：保证每个命中的视频至少保留 1 条最高分证据，且排在前面避免被上下文长度截断。
     for (ScoredCrossSegment candidate : sorted) {
-      if (selected.size() >= MAX_HITS) break;
+      if (selected.size() >= totalLimit) break;
+      Long mediaId = candidate.media().getId();
+      if (perVideoCount.containsKey(mediaId)) continue;
+      perVideoCount.put(mediaId, 1);
+      selected.add(candidate);
+      chosen.add(candidate);
+    }
+    // 第二轮：按相关度降序补足剩余槽位，单视频不超过 perVideoCap。
+    for (ScoredCrossSegment candidate : sorted) {
+      if (selected.size() >= totalLimit) break;
+      if (chosen.contains(candidate)) continue;
       Long mediaId = candidate.media().getId();
       int count = perVideoCount.getOrDefault(mediaId, 0);
       if (count >= perVideoCap) continue;
       perVideoCount.put(mediaId, count + 1);
       selected.add(candidate);
+      chosen.add(candidate);
     }
     return selected;
   }

@@ -132,4 +132,122 @@ class QwenMediaAdaptersTest {
       server.stop(0);
     }
   }
+
+  @Test
+  void asrRetriesOn429WithRetryAfterAndBoundsGlobalConcurrency(@TempDir Path temp)
+      throws Exception {
+    var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    var active = new java.util.concurrent.atomic.AtomicInteger();
+    var maxActive = new java.util.concurrent.atomic.AtomicInteger();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/retry/chat/completions",
+        exchange -> {
+          int call = attempts.incrementAndGet();
+          if (call <= 2) {
+            exchange.getResponseHeaders().add("Retry-After", "0");
+            exchange.sendResponseHeaders(429, -1);
+            exchange.close();
+            return;
+          }
+          byte[] bytes =
+              "{\"choices\":[{\"message\":{\"content\":\"限流恢复成功\"}}]}"
+                  .getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, bytes.length);
+          exchange.getResponseBody().write(bytes);
+          exchange.close();
+        });
+    server.createContext(
+        "/slow/chat/completions",
+        exchange -> {
+          int cur = active.incrementAndGet();
+          maxActive.accumulateAndGet(cur, Math::max);
+          try {
+            Thread.sleep(70);
+          } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+          } finally {
+            active.decrementAndGet();
+          }
+          byte[] bytes =
+              "{\"choices\":[{\"message\":{\"content\":\"ok\"}}] }"
+                  .getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, bytes.length);
+          exchange.getResponseBody().write(bytes);
+          exchange.close();
+        });
+    server.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+    server.start();
+    try {
+      Path audio = temp.resolve("audio_001.mp3");
+      Files.write(audio, new byte[] {1, 2, 3});
+      String retryUrl =
+          "http://127.0.0.1:" + server.getAddress().getPort() + "/retry/chat/completions";
+      AliyunAsrUtils retryAsr = new AliyunAsrUtils("k", retryUrl, "qwen3-asr-flash", 2, 0L);
+      assertEquals("限流恢复成功", retryAsr.audioToText(audio.toString()));
+      assertEquals(3, attempts.get());
+      assertEquals(2000L, AliyunAsrUtils.retryAfterMillis("2"));
+      assertEquals(0L, AliyunAsrUtils.retryAfterMillis("not-a-date"));
+
+      String slowUrl =
+          "http://127.0.0.1:" + server.getAddress().getPort() + "/slow/chat/completions";
+      AliyunAsrUtils boundedAsr = new AliyunAsrUtils("k", slowUrl, "qwen3-asr-flash", 2, 0L);
+      try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+        var futures = new java.util.ArrayList<java.util.concurrent.Future<String>>();
+        for (int i = 0; i < 6; i++) {
+          futures.add(pool.submit(() -> boundedAsr.audioToText(audio.toString())));
+        }
+        for (var f : futures) assertEquals("ok", f.get());
+      }
+      assertTrue(maxActive.get() <= 2, "global ASR semaphore exceeded cap: " + maxActive.get());
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
+  void embeddingRetriesTransient429AndFailsFastOn400() throws IOException {
+    var retryAttempts = new java.util.concurrent.atomic.AtomicInteger();
+    var badRequestAttempts = new java.util.concurrent.atomic.AtomicInteger();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/retry/embeddings",
+        exchange -> {
+          int call = retryAttempts.incrementAndGet();
+          if (call <= 2) {
+            exchange.getResponseHeaders().add("Retry-After", "0");
+            exchange.sendResponseHeaders(429, -1);
+            exchange.close();
+            return;
+          }
+          byte[] bytes = "{\"data\":[{\"embedding\":[0.5,0.5]}]}".getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, bytes.length);
+          exchange.getResponseBody().write(bytes);
+          exchange.close();
+        });
+    server.createContext(
+        "/bad/embeddings",
+        exchange -> {
+          badRequestAttempts.incrementAndGet();
+          exchange.sendResponseHeaders(400, -1);
+          exchange.close();
+        });
+    server.start();
+    try {
+      String retryBase = "http://127.0.0.1:" + server.getAddress().getPort() + "/retry";
+      EmbeddingUtils retryEmb = new EmbeddingUtils("k", retryBase, "text-embedding-v4", 2, 0L);
+      assertEquals(List.of(0.5, 0.5), retryEmb.embed("测试重试"));
+      assertEquals(3, retryAttempts.get());
+
+      String badBase = "http://127.0.0.1:" + server.getAddress().getPort() + "/bad";
+      EmbeddingUtils badEmb = new EmbeddingUtils("k", badBase, "text-embedding-v4", 2, 0L);
+      assertThrows(IllegalArgumentException.class, () -> badEmb.embed("非法参数"));
+      assertEquals(1, badRequestAttempts.get());
+    } finally {
+      server.stop(0);
+    }
+  }
 }

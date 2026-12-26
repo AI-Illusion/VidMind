@@ -87,10 +87,13 @@ public class AnalysisRuns {
         .isEmpty();
   }
 
+  private static final long LEASE_RENEW_INTERVAL_NANOS =
+      java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+
   @Transactional
   public int begin(String key, String id) {
     if (db.update(
-            "UPDATE analysis_runs SET attempts=attempts+1,next_send=NOW(3)+INTERVAL 5 MINUTE WHERE task_key=? AND run_id=?",
+            "UPDATE analysis_runs SET attempts=attempts+1,next_send=NOW(3)+INTERVAL 15 MINUTE WHERE task_key=? AND run_id=?",
             key,
             id)
         == 0) return 0;
@@ -99,7 +102,19 @@ public class AnalysisRuns {
   }
 
   // The incremented attempt is a fencing token. Hold the run row only during short commits.
-  private record Claim(String run, int attempt, JdbcTemplate db) {}
+  private static final class Claim {
+    private final String run;
+    private final int attempt;
+    private final JdbcTemplate db;
+    private long lastRenewedNanos;
+
+    private Claim(String run, int attempt, JdbcTemplate db) {
+      this.run = run;
+      this.attempt = attempt;
+      this.db = db;
+      this.lastRenewedNanos = System.nanoTime();
+    }
+  }
 
   private static final ThreadLocal<Claim> CURRENT = new ThreadLocal<>();
 
@@ -113,26 +128,47 @@ public class AnalysisRuns {
 
   public static String claimedRun() {
     var claim = CURRENT.get();
-    return claim == null ? null : claim.run();
+    return claim == null ? null : claim.run;
+  }
+
+  public static void renewCurrent() {
+    renewCurrent(false);
+  }
+
+  static void renewCurrent(boolean force) {
+    var claim = CURRENT.get();
+    if (claim == null) return;
+    long now = System.nanoTime();
+    if (!force && now - claim.lastRenewedNanos < LEASE_RENEW_INTERVAL_NANOS) return;
+    try {
+      claim.db.update(
+          "UPDATE analysis_runs SET next_send=NOW(3)+INTERVAL 15 MINUTE WHERE run_id=? AND attempts=?",
+          claim.run,
+          claim.attempt);
+      claim.lastRenewedNanos = now;
+    } catch (RuntimeException e) {
+      LoggerFactory.getLogger(AnalysisRuns.class)
+          .warn("analysis_run_lease_renew_failed run={}", claim.run, e);
+    }
   }
 
   public static void guard() {
     var claim = CURRENT.get();
     if (claim != null
         && claim
-            .db()
+            .db
             .queryForList(
                 "select 1 from analysis_runs where run_id=? and attempts=? for update",
                 Integer.class,
-                claim.run(),
-                claim.attempt())
+                claim.run,
+                claim.attempt)
             .isEmpty()) throw new IllegalStateException("任务已结束或由新执行者接管");
   }
 
   public void finish(String id) {
     var claim = CURRENT.get();
     if (claim != null) {
-      db.update("delete from analysis_runs where run_id=? and attempts=?", id, claim.attempt());
+      db.update("delete from analysis_runs where run_id=? and attempts=?", id, claim.attempt);
       return;
     }
     db.update("DELETE FROM analysis_runs WHERE run_id=?", id);
@@ -162,10 +198,15 @@ public class AnalysisRuns {
   public void retry() {
     for (var row :
         db.queryForList(
-            "SELECT run_id,CAST(message AS CHAR CHARACTER SET utf8mb4) AS payload FROM analysis_runs WHERE next_send <= NOW(3) ORDER BY next_send LIMIT 10")) {
+            "SELECT run_id,attempts,CAST(message AS CHAR CHARACTER SET utf8mb4) AS payload FROM analysis_runs WHERE next_send <= NOW(3) ORDER BY next_send LIMIT 10")) {
       String id = row.get("run_id").toString();
+      Object rawAttempts = row.get("attempts");
+      int attempts = rawAttempts instanceof Number n ? n.intValue() : 0;
+      String delay = attempts > 0 ? "INTERVAL 5 MINUTE" : "INTERVAL 1 MINUTE";
       if (db.update(
-              "UPDATE analysis_runs SET next_send=NOW(3)+INTERVAL 1 MINUTE WHERE run_id=? AND next_send<=NOW(3)",
+              "UPDATE analysis_runs SET next_send=NOW(3)+"
+                  + delay
+                  + " WHERE run_id=? AND next_send<=NOW(3)",
               id)
           != 1) continue;
       try {
@@ -186,8 +227,7 @@ public class AnalysisRuns {
   boolean removeFailed(String id, boolean onlyUnclaimed) {
     var claim = CURRENT.get();
     if (claim != null && !onlyUnclaimed)
-      return db.update(
-              "delete from analysis_runs where run_id=? and attempts=?", id, claim.attempt())
+      return db.update("delete from analysis_runs where run_id=? and attempts=?", id, claim.attempt)
           == 1;
     String gate = onlyUnclaimed ? " AND attempts=0" : "";
     return db.update("DELETE FROM analysis_runs WHERE run_id=?" + gate, id) == 1;

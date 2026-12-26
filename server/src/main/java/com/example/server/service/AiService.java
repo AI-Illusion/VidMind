@@ -227,9 +227,18 @@ public class AiService {
     if (ownerMediaId == null || ownerMediaId.equals(mediaFile.getId())) return null;
 
     VideoContext ownerContext = checkpointService.loadContext(ownerMediaId);
-    if (ownerContext == null) {
-      // 归属记录过期或对应检查点已被清理，丢弃这条索引，走正常构建。
-      redisTemplate.delete(AnalysisTaskKeys.contextOwner(contentHash));
+    if (ownerContext == null || !hasVisualEvidence(ownerContext)) {
+      // 归属记录过期、对应检查点已被清理，或原上下文为 OCR 分支失败的降级产物（0 帧 / 0 OCR），
+      // 丢弃这条索引，走正常构建以避免复用残缺上下文。
+      if (ownerContext != null) {
+        telemetry.increment(traceId, "degradedContextReuseRejected", 1);
+        log.warn(
+            "video_context_reuse_rejected_degraded mediaId={} sourceMediaId={} contentHash={}",
+            mediaFile.getId(),
+            ownerMediaId,
+            contentHash);
+      }
+      forgetContextOwner(contentHash);
       return null;
     }
 
@@ -261,8 +270,18 @@ public class AiService {
         videoContextService.deleteEvidenceFrames(context);
         throw e;
       }
-      // 先落盘再登记归属：登记成功即意味着该上下文确实可被读取，避免别人拿到空索引。
-      rememberContextOwner(contentHash, mediaFile.getId());
+      // 先落盘再登记归属：登记成功即意味着该上下文确实可被读取；仅在视觉分支产出了有效帧或 OCR 时
+      // 才对外共享，避免 OCR 失败的降级上下文被后续同哈希视频复用。
+      if (hasVisualEvidence(context)) {
+        rememberContextOwner(contentHash, mediaFile.getId());
+      } else {
+        telemetry.increment(traceId, "degradedContextSkippedOwner", 1);
+        log.warn(
+            "video_context_owner_skipped_degraded mediaId={} contentHash={} segments={}",
+            mediaFile.getId(),
+            contentHash,
+            context.segments().size());
+      }
       telemetry.stage(traceId, TaskStage.VIDEO_CONTEXT.name(), started, true);
       return context;
     } catch (RuntimeException e) {
@@ -282,6 +301,20 @@ public class AiService {
       // 复用只是省钱优化，Redis 故障时退回正常构建，不能因此让分析失败。
       log.warn("context_owner_read_failed contentHash={}", contentHash, e);
       return null;
+    }
+  }
+
+  static boolean hasVisualEvidence(VideoContext context) {
+    return context != null
+        && context.segments().stream()
+            .anyMatch(s -> !s.evidenceFrames().isEmpty() || !s.ocrTexts().isEmpty());
+  }
+
+  private void forgetContextOwner(String contentHash) {
+    try {
+      redisTemplate.delete(AnalysisTaskKeys.contextOwner(contentHash));
+    } catch (RuntimeException e) {
+      log.warn("context_owner_delete_failed contentHash={}", contentHash, e);
     }
   }
 

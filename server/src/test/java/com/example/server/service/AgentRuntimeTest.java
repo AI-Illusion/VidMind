@@ -274,4 +274,47 @@ class AgentRuntimeTest {
     assertTrue(hits.getFirst().snippet().contains("CPU"));
     verify(deepSeek, never()).planRetrieval(anyString());
   }
+
+  @Test
+  void finalStepWithWrittenSectionsRestrictsToolsToFinishAndAddsWrapUpNotice() {
+    var tightLoop =
+        new AgentLoopService(
+            model,
+            retrieval,
+            store,
+            new AgentTelemetry(null, json),
+            frames,
+            events,
+            4,
+            30000,
+            50000,
+            0);
+    var observations = new java.util.ArrayList<String>();
+    var toolNamesPerStep = new java.util.ArrayList<List<String>>();
+    when(model.decide(anyString(), anyString(), anyList()))
+        .thenAnswer(
+            invocation -> {
+              observations.add(invocation.getArgument(1));
+              @SuppressWarnings("unchecked")
+              List<dev.langchain4j.agent.tool.ToolSpecification> tools = invocation.getArgument(2);
+              toolNamesPerStep.add(tools.stream().map(t -> t.name()).toList());
+              return switch (observations.size()) {
+                case 1 -> write("writeSection", "第一章正文");
+                case 2 -> action("readTimeline", "at", "0");
+                case 3 -> action("saveFinding", "note", "记录要点");
+                default -> action("finish", "title", "末步顺利发布", "uncertainty", "");
+              };
+            });
+
+    var state = tightLoop.run(1L, context, null);
+
+    assertEquals("末步顺利发布", state.result().title());
+    assertEquals(4, observations.size());
+    assertFalse(observations.get(0).contains("即将达到步数上限"));
+    assertTrue(observations.get(1).contains("【即将达到步数上限】"));
+    assertTrue(observations.get(2).contains("【即将达到步数上限】"));
+    assertTrue(observations.get(3).contains("【最后一步】"));
+    assertEquals(List.of("finish"), toolNamesPerStep.get(3));
+    assertTrue(toolNamesPerStep.get(1).size() > 1);
+  }
 }

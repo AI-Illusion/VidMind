@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -28,7 +29,8 @@ import org.springframework.stereotype.Component;
 public class OcrUtils {
 
   private static final Logger log = LoggerFactory.getLogger(OcrUtils.class);
-  private static final int MAX_CLOUD_ATTEMPTS = 3;
+  private static final int MAX_CLOUD_ATTEMPTS = 5;
+  private static final int DEFAULT_MAX_CLOUD_CONCURRENCY = 4;
   private static final MediaType JSON_MEDIA_TYPE =
       MediaType.parse("application/json; charset=utf-8");
   private static final String VISION_OCR_PROMPT =
@@ -40,6 +42,7 @@ public class OcrUtils {
   private final String apiKey;
   private final String ocrUrl;
   private final String ocrModel;
+  private final Semaphore cloudPermits;
   private final OkHttpClient client = buildClient();
 
   private static OkHttpClient buildClient() {
@@ -56,7 +59,16 @@ public class OcrUtils {
   }
 
   public OcrUtils(String ocrCommand, MediaProcessRunner processes) {
-    this(ocrCommand, "", "", "", processes);
+    this(ocrCommand, "", "", "", processes, DEFAULT_MAX_CLOUD_CONCURRENCY);
+  }
+
+  public OcrUtils(
+      String ocrCommand,
+      String apiKey,
+      String ocrUrl,
+      String ocrModel,
+      MediaProcessRunner processes) {
+    this(ocrCommand, apiKey, ocrUrl, ocrModel, processes, DEFAULT_MAX_CLOUD_CONCURRENCY);
   }
 
   @Autowired
@@ -65,12 +77,14 @@ public class OcrUtils {
       @Value("${ai.ocr.api-key:}") String apiKey,
       @Value("${ai.ocr.url:}") String ocrUrl,
       @Value("${ai.ocr.model:}") String ocrModel,
-      MediaProcessRunner processes) {
+      MediaProcessRunner processes,
+      @Value("${ai.ocr.concurrency:4}") int maxCloudConcurrency) {
     this.ocrCommand = ocrCommand;
     this.apiKey = apiKey == null ? "" : apiKey.trim();
     this.ocrUrl = ocrUrl == null ? "" : ocrUrl.trim();
     this.ocrModel = ocrModel == null ? "" : ocrModel.trim();
     this.processes = processes;
+    this.cloudPermits = new Semaphore(Math.max(1, maxCloudConcurrency), true);
   }
 
   public String recognize(File image) {
@@ -143,18 +157,34 @@ public class OcrUtils {
             .post(RequestBody.create(payload.toString(), JSON_MEDIA_TYPE))
             .build();
 
-    var call = client.newCall(request);
     long remainingMs = Math.min(90_000L, AgentExecutionBudget.remainingMillis());
-    call.timeout().timeout(Math.max(1L, remainingMs), TimeUnit.MILLISECONDS);
-    try (Response response = call.execute()) {
-      String body = response.body() == null ? "" : response.body().string();
-      if (response.isSuccessful()) {
-        return extractVisionText(JSON.parseObject(body));
+    boolean acquired;
+    try {
+      acquired = cloudPermits.tryAcquire(Math.max(1L, remainingMs), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Vision OCR 等待并发槽位被中断", e);
+    }
+    if (!acquired) {
+      AgentExecutionBudget.check("云端 OCR 并发等待");
+      throw new IOException("Vision OCR 并发等待超时");
+    }
+    try {
+      var call = client.newCall(request);
+      long callRemainingMs = Math.min(90_000L, AgentExecutionBudget.remainingMillis());
+      call.timeout().timeout(Math.max(1L, callRemainingMs), TimeUnit.MILLISECONDS);
+      try (Response response = call.execute()) {
+        String body = response.body() == null ? "" : response.body().string();
+        if (response.isSuccessful()) {
+          return extractVisionText(JSON.parseObject(body));
+        }
+        if (response.code() == 429 || response.code() >= 500) {
+          throw new VisionUnavailable(response.code(), response.header("Retry-After"));
+        }
+        throw new IllegalArgumentException("Vision OCR rejected with HTTP " + response.code());
       }
-      if (response.code() == 429 || response.code() >= 500) {
-        throw new VisionUnavailable(response.code(), response.header("Retry-After"));
-      }
-      throw new IllegalArgumentException("Vision OCR rejected with HTTP " + response.code());
+    } finally {
+      cloudPermits.release();
     }
   }
 

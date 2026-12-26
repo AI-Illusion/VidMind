@@ -111,6 +111,88 @@ class CrossVideoKnowledgeServiceTest {
   }
 
   @Test
+  void guaranteesEveryRelevantVideoIsRepresentedAcrossFourVideos() {
+    MediaService mediaService = mock(MediaService.class);
+    AgentCheckpointService checkpoints = mock(AgentCheckpointService.class);
+    LongVideoContextService longVideo = mock(LongVideoContextService.class);
+    QdrantVectorStore qdrant = mock(QdrantVectorStore.class);
+    EmbeddingUtils embeddings = mock(EmbeddingUtils.class);
+    DeepSeekUtils llm = mock(DeepSeekUtils.class);
+
+    MediaFile v1 = media(24L, "English.mp4");
+    MediaFile v2 = media(25L, "PC_Build.mp4");
+    MediaFile v3 = media(26L, "Dexterous_Hand.mp4");
+    MediaFile v4 = media(27L, "Ancient_History.mp4");
+    when(mediaService.listByUser(5L)).thenReturn(List.of(v1, v2, v3, v4));
+
+    when(checkpoints.loadChunks(24L))
+        .thenReturn(
+            List.of(
+                chunk(0, "英语语法导学", "英语核心语法讲解一", List.of(0.95, 0.05)),
+                chunk(300_000, "英语长难句", "英语核心语法讲解二", List.of(0.93, 0.07)),
+                chunk(600_000, "英语词法总结", "英语核心语法讲解三", List.of(0.91, 0.09)),
+                chunk(900_000, "英语真题演练", "英语核心语法讲解四", List.of(0.89, 0.11))));
+    when(checkpoints.loadChunks(25L))
+        .thenReturn(
+            List.of(
+                chunk(0, "装机主板讲解", "装机核心教程一", List.of(0.94, 0.06)),
+                chunk(300_000, "装机CPU安装", "装机核心教程二", List.of(0.92, 0.08)),
+                chunk(600_000, "装机内存显卡", "装机核心教程三", List.of(0.90, 0.10)),
+                chunk(900_000, "装机通电点亮", "装机核心教程四", List.of(0.88, 0.12))));
+    when(checkpoints.loadChunks(26L))
+        .thenReturn(
+            List.of(
+                chunk(0, "灵巧手结构", "灵巧手驱动与自由度", List.of(0.60, 0.40)),
+                chunk(300_000, "灵巧手控制", "灵巧手触觉传感方案", List.of(0.55, 0.45))));
+    when(checkpoints.loadChunks(27L))
+        .thenReturn(
+            List.of(
+                chunk(0, "中国古代史分期", "先秦到明清制度演变", List.of(0.52, 0.48)),
+                chunk(300_000, "古代史科举制度", "隋唐科举与政治结构", List.of(0.48, 0.52))));
+
+    when(llm.planRetrieval("这些视频分别讲了什么核心内容？"))
+        .thenReturn(new VideoRetrievalIntent("视频核心内容主题概要", List.of("核心", "讲解", "制度"), List.of()));
+    when(embeddings.embed("视频核心内容主题概要")).thenReturn(List.of(1.0, 0.0));
+    when(qdrant.searchAcrossMedia(eq(List.of(24L, 25L, 26L, 27L)), anyList(), anyInt()))
+        .thenReturn(
+            List.of(
+                new QdrantVectorStore.MultiMediaVectorHit(24L, 0, 300_000L, 0.95),
+                new QdrantVectorStore.MultiMediaVectorHit(24L, 300_000L, 600_000L, 0.93),
+                new QdrantVectorStore.MultiMediaVectorHit(24L, 600_000L, 900_000L, 0.91),
+                new QdrantVectorStore.MultiMediaVectorHit(25L, 0, 300_000L, 0.94),
+                new QdrantVectorStore.MultiMediaVectorHit(25L, 300_000L, 600_000L, 0.92),
+                new QdrantVectorStore.MultiMediaVectorHit(25L, 600_000L, 900_000L, 0.90),
+                new QdrantVectorStore.MultiMediaVectorHit(26L, 0, 300_000L, 0.60),
+                new QdrantVectorStore.MultiMediaVectorHit(27L, 0, 300_000L, 0.52)));
+    when(llm.answerCrossVideo(eq("这些视频分别讲了什么核心内容？"), anyString(), any()))
+        .thenReturn("四个视频分别覆盖英语、装机、灵巧手与中国古代史。");
+
+    var service =
+        new CrossVideoKnowledgeService(
+            mediaService, checkpoints, longVideo, qdrant, embeddings, llm);
+    KnowledgeAskResponse response = service.ask(5L, "这些视频分别讲了什么核心内容？", null);
+
+    var coveredIds = response.hits().stream().map(CrossVideoHit::mediaId).distinct().toList();
+    assertTrue(
+        coveredIds.containsAll(List.of(24L, 25L, 26L, 27L)),
+        "expected all 4 videos covered, got: " + coveredIds);
+    ArgumentCaptor<String> evidenceCaptor = ArgumentCaptor.forClass(String.class);
+    verify(llm).answerCrossVideo(eq("这些视频分别讲了什么核心内容？"), evidenceCaptor.capture(), any());
+    String evidence = evidenceCaptor.getValue();
+    assertTrue(evidence.contains("English.mp4"));
+    assertTrue(evidence.contains("PC_Build.mp4"));
+    assertTrue(evidence.contains("Dexterous_Hand.mp4"));
+    assertTrue(evidence.contains("Ancient_History.mp4"));
+  }
+
+  private VideoChunk chunk(long startMs, String summary, String transcript, List<Double> vec) {
+    var seg =
+        new VideoContext.VideoSegment(startMs, startMs + 60_000L, transcript, List.of(), List.of());
+    return new VideoChunk(
+        startMs, startMs + 300_000L, summary, List.of(summary), List.of(seg), vec);
+  }
+
+  @Test
   void rejectsUnownedMediaIdsBeforeTouchingVectorStoreOrModel() {
     MediaService mediaService = mock(MediaService.class);
     QdrantVectorStore qdrant = mock(QdrantVectorStore.class);
