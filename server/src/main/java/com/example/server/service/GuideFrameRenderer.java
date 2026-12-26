@@ -3,14 +3,25 @@ package com.example.server.service;
 import com.example.server.dto.AgentState;
 import com.example.server.dto.TaskStatus;
 import com.example.server.dto.VideoContext;
+import com.example.server.utils.MediaProcessRunner;
 import com.example.server.utils.MinioUtils;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /** 将精讲正文中的 [[frame:MM:SS|说明]] 占位符实时解析为可点击跳转的 MinIO 预签名关键帧图片。 */
@@ -20,14 +31,27 @@ public class GuideFrameRenderer {
   private static final Logger log = LoggerFactory.getLogger(GuideFrameRenderer.class);
   private static final Pattern FRAME_TOKEN =
       Pattern.compile("\\[\\[frame:([^\\]|]+?)(?:\\|([^\\]]*))?\\]\\]");
+  private static final long EXACT_SNAP_DISTANCE_MS = 10_000L;
   private static final long MAX_SNAP_DISTANCE_MS = 90_000L;
+  private static final int MAX_ONDEMAND_EXTRACTIONS_PER_RENDER = 16;
+  private static final Duration EXTRACT_TIMEOUT = Duration.ofSeconds(20);
 
   private final AgentCheckpointService checkpointService;
   private final MinioUtils minioUtils;
+  private final MediaProcessRunner mediaProcessRunner;
 
   public GuideFrameRenderer(AgentCheckpointService checkpointService, MinioUtils minioUtils) {
+    this(checkpointService, minioUtils, null);
+  }
+
+  @Autowired
+  public GuideFrameRenderer(
+      AgentCheckpointService checkpointService,
+      MinioUtils minioUtils,
+      MediaProcessRunner mediaProcessRunner) {
     this.checkpointService = checkpointService;
     this.minioUtils = minioUtils;
+    this.mediaProcessRunner = mediaProcessRunner;
   }
 
   public TaskStatus renderCompleted(Long mediaId, AgentState agentState) {
@@ -43,35 +67,159 @@ public class GuideFrameRenderer {
     if (mediaId == null || markdown == null || !markdown.contains("[[frame:")) {
       return markdown;
     }
-    List<FrameCandidate> frames = loadFrames(mediaId);
+    VideoContext context = loadContext(mediaId);
+    List<FrameCandidate> frames = extractPreloadedFrames(context);
+    Map<Long, FrameCandidate> onDemandCache =
+        prefetchMissingFrames(mediaId, context, markdown, frames);
+
     Matcher matcher = FRAME_TOKEN.matcher(markdown);
     StringBuilder out = new StringBuilder();
     while (matcher.find()) {
       String rawTime = matcher.group(1).trim();
       String rawCaption = matcher.group(2) == null ? "" : matcher.group(2).trim();
       long targetMs = parseTimestampMs(rawTime);
-      String replacement = buildReplacement(targetMs, rawTime, rawCaption, frames);
+      String replacement = buildReplacement(targetMs, rawTime, rawCaption, frames, onDemandCache);
       matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
     }
     matcher.appendTail(out);
     return out.toString();
   }
 
+  private Map<Long, FrameCandidate> prefetchMissingFrames(
+      Long mediaId, VideoContext context, String markdown, List<FrameCandidate> frames) {
+    if (mediaProcessRunner == null
+        || context == null
+        || !minioUtils.isManagedFile(context.source())) {
+      return Map.of();
+    }
+    long maxMs =
+        context.segments().isEmpty()
+            ? Long.MAX_VALUE
+            : Math.max(0L, context.segments().getLast().endMs() - 1000L);
+    Map<Long, Long> toResolve = new LinkedHashMap<>();
+    Matcher matcher = FRAME_TOKEN.matcher(markdown);
+    while (matcher.find() && toResolve.size() < MAX_ONDEMAND_EXTRACTIONS_PER_RENDER) {
+      long targetMs = parseTimestampMs(matcher.group(1).trim());
+      if (targetMs < 0) continue;
+      if (findNearest(frames, targetMs, EXACT_SNAP_DISTANCE_MS) != null) continue;
+      long clampedMs = Math.min(targetMs, maxMs);
+      long sec = clampedMs / 1000L;
+      toResolve.putIfAbsent(sec, clampedMs);
+    }
+    if (toResolve.isEmpty()) return Map.of();
+
+    Map<Long, FrameCandidate> resolved = new ConcurrentHashMap<>();
+    String readableVideo;
+    try {
+      readableVideo = minioUtils.readableSource(context.source());
+    } catch (RuntimeException e) {
+      log.warn("guide_frame_source_presign_failed mediaId={}", mediaId, e);
+      return Map.of();
+    }
+    if (readableVideo == null || readableVideo.isBlank()) return Map.of();
+
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      List<Future<?>> tasks = new ArrayList<>(toResolve.size());
+      for (var entry : toResolve.entrySet()) {
+        long sec = entry.getKey();
+        long tsMs = entry.getValue();
+        tasks.add(
+            executor.submit(
+                () -> {
+                  FrameCandidate frame = ensureGuideFrame(mediaId, readableVideo, sec, tsMs);
+                  if (frame != null) resolved.put(sec, frame);
+                }));
+      }
+      for (Future<?> task : tasks) {
+        try {
+          task.get();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          break;
+        } catch (Exception e) {
+          log.warn("guide_frame_ondemand_task_failed mediaId={}", mediaId, e);
+        }
+      }
+    }
+    return resolved;
+  }
+
+  private FrameCandidate ensureGuideFrame(
+      Long mediaId, String readableVideo, long sec, long timestampMs) {
+    String objectName = "evidence-frames/guide-" + mediaId + "-" + sec + "s.jpg";
+    try {
+      if (minioUtils.objectExists(objectName)) {
+        return new FrameCandidate(timestampMs, minioUtils.objectUrl(objectName));
+      }
+    } catch (RuntimeException e) {
+      log.warn("guide_frame_stat_failed object={}", objectName, e);
+    }
+
+    Path tempFrame = null;
+    Path tempLog = null;
+    try {
+      tempFrame = Files.createTempFile("vidmind-guide-frame-", ".jpg");
+      tempLog = Files.createTempFile("vidmind-guide-frame-", ".log");
+      mediaProcessRunner.ffmpeg(
+          List.of(
+              "-y",
+              "-ss",
+              Long.toString(sec),
+              "-i",
+              readableVideo,
+              "-frames:v",
+              "1",
+              "-vf",
+              "scale=min(1280\\,iw):-2",
+              tempFrame.toString()),
+          tempLog,
+          EXTRACT_TIMEOUT);
+      long size = Files.size(tempFrame);
+      if (size <= 0) return null;
+      try (InputStream in = Files.newInputStream(tempFrame)) {
+        String url = minioUtils.uploadObject(objectName, in, size, "image/jpeg");
+        return new FrameCandidate(timestampMs, url);
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (Exception e) {
+      log.warn("guide_frame_ondemand_extract_failed mediaId={} sec={}", mediaId, sec, e);
+      return null;
+    } finally {
+      if (tempLog != null) MediaProcessRunner.deleteTemporaryOutput(tempLog);
+      if (tempFrame != null) MediaProcessRunner.deleteTemporaryOutput(tempFrame);
+    }
+  }
+
   private String buildReplacement(
-      long targetMs, String rawTime, String rawCaption, List<FrameCandidate> frames) {
+      long targetMs,
+      String rawTime,
+      String rawCaption,
+      List<FrameCandidate> frames,
+      Map<Long, FrameCandidate> onDemandCache) {
     if (targetMs < 0) {
       return rawCaption.isBlank() ? "" : rawCaption;
     }
     long targetSec = targetMs / 1000;
     String displayTime = formatTime(targetMs);
     String safeCaption = sanitizeCaption(rawCaption.isBlank() ? "关键画面" : rawCaption);
-    FrameCandidate nearest = findNearest(frames, targetMs);
-    if (nearest != null) {
+    FrameCandidate chosen = findNearest(frames, targetMs, EXACT_SNAP_DISTANCE_MS);
+    if (chosen == null) chosen = onDemandCache.get(targetSec);
+    if (chosen == null && !onDemandCache.isEmpty()) {
+      chosen =
+          onDemandCache.values().stream()
+              .min(Comparator.comparingLong(c -> Math.abs(c.timestampMs() - targetMs)))
+              .filter(c -> Math.abs(c.timestampMs() - targetMs) <= MAX_SNAP_DISTANCE_MS)
+              .orElse(null);
+    }
+    if (chosen == null) chosen = findNearest(frames, targetMs, MAX_SNAP_DISTANCE_MS);
+    if (chosen != null) {
       try {
-        String url = minioUtils.readableSource(nearest.objectName());
+        String url = minioUtils.readableSource(chosen.objectName());
         if (url != null && !url.isBlank()) {
-          long frameSec = nearest.timestampMs() / 1000;
-          String frameTime = formatTime(nearest.timestampMs());
+          long frameSec = chosen.timestampMs() / 1000;
+          String frameTime = formatTime(chosen.timestampMs());
           return "[!["
               + safeCaption
               + " · "
@@ -85,21 +233,22 @@ public class GuideFrameRenderer {
               + ")";
         }
       } catch (RuntimeException e) {
-        log.warn(
-            "guide_frame_presign_failed object={} target={}", nearest.objectName(), rawTime, e);
+        log.warn("guide_frame_presign_failed object={} target={}", chosen.objectName(), rawTime, e);
       }
     }
     return "[" + displayTime + "](" + "#video-t=" + targetSec + ") " + safeCaption;
   }
 
-  private List<FrameCandidate> loadFrames(Long mediaId) {
-    VideoContext context;
+  private VideoContext loadContext(Long mediaId) {
     try {
-      context = checkpointService.loadContext(mediaId);
+      return checkpointService.loadContext(mediaId);
     } catch (RuntimeException e) {
       log.warn("guide_frame_context_load_failed mediaId={}", mediaId, e);
-      return List.of();
+      return null;
     }
+  }
+
+  private List<FrameCandidate> extractPreloadedFrames(VideoContext context) {
     if (context == null || context.segments().isEmpty()) return List.of();
     List<FrameCandidate> candidates = new ArrayList<>();
     for (VideoContext.VideoSegment segment : context.segments()) {
@@ -121,7 +270,8 @@ public class GuideFrameRenderer {
     return candidates;
   }
 
-  private FrameCandidate findNearest(List<FrameCandidate> frames, long targetMs) {
+  private FrameCandidate findNearest(
+      List<FrameCandidate> frames, long targetMs, long maxDistanceMs) {
     FrameCandidate best = null;
     long bestDiff = Long.MAX_VALUE;
     for (FrameCandidate frame : frames) {
@@ -131,7 +281,7 @@ public class GuideFrameRenderer {
         best = frame;
       }
     }
-    return best != null && bestDiff <= MAX_SNAP_DISTANCE_MS ? best : null;
+    return best != null && bestDiff <= maxDistanceMs ? best : null;
   }
 
   static long parseTimestampMs(String raw) {

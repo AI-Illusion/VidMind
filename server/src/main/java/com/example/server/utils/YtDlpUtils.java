@@ -90,7 +90,8 @@ public class YtDlpUtils {
     try {
       ProcessBuilder process =
           new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(logPath.toFile());
-      if (processes.run(process, Duration.ofMinutes(30)) != 0 || !Files.isRegularFile(outputPath)) {
+      if (processes.runDownload(process, Duration.ofMinutes(30)) != 0
+          || !Files.isRegularFile(outputPath)) {
         StringBuilder tail = new StringBuilder();
         try (var lines = Files.lines(logPath)) {
           lines

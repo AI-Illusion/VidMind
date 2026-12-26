@@ -41,7 +41,7 @@ public class AgentLoopService {
           tool("saveFinding", "保存值得跨轮保留的事实、时间或证据缺口", "note"),
           tool(
               "writeSection",
-              "新增章节。id为稳定英文标识，starts为原始片段起点毫秒，以逗号分隔，纯扩展可空",
+              "新增章节。id为稳定英文标识，starts为原始片段起点毫秒，以逗号分隔，纯扩展可空；图文精讲中涉及关键画面/图表/演示时在body独占一行写[[frame:MM:SS|画面说明]]",
               "id",
               "heading",
               "body",

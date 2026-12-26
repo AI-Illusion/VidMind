@@ -194,4 +194,30 @@ class MediaProcessRunnerTest {
     }
     assertFalse(Files.exists(file));
   }
+
+  @Test
+  void downloadSlotDoesNotBlockMediaProcessingSlot() throws Exception {
+    MediaProcessRunner runner = new MediaProcessRunner(1, 1, "");
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var downloading =
+          executor.submit(
+              () -> {
+                try {
+                  return runner.runDownload(command("sleep"), Duration.ofSeconds(15));
+                } catch (Exception e) {
+                  return -1;
+                }
+              });
+      try {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!Files.exists(directory.resolve("pid")) && System.nanoTime() < deadline)
+          Thread.sleep(20);
+        assertTrue(Files.exists(directory.resolve("pid")));
+        assertEquals(0, runner.run(command("exclusive"), Duration.ofSeconds(5)));
+      } finally {
+        downloading.cancel(true);
+        runner.close();
+      }
+    }
+  }
 }

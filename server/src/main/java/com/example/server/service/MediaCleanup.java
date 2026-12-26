@@ -80,6 +80,7 @@ public class MediaCleanup {
         String paths =
             db.queryForObject("SELECT paths FROM media_cleanup WHERE media_id=?", String.class, id);
         for (String path : json.readValue(paths, String[].class)) objects.removeFile(path);
+        objects.removeByPrefix("evidence-frames/guide-" + id + "-");
         vectors.deleteMedia(id);
         db.update("DELETE FROM media_cleanup WHERE media_id=?", id);
       } catch (Exception e) {

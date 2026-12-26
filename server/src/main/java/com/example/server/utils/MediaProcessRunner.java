@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class MediaProcessRunner {
   private final Semaphore slots;
+  private final Semaphore downloadSlots = new Semaphore(2, true);
   private final String threads;
   private final String ffmpeg;
   private final String ffprobe;
@@ -27,7 +28,7 @@ public class MediaProcessRunner {
   private volatile boolean closed;
 
   public MediaProcessRunner(
-      @Value("${tool.media.max-processes:2}") int maxProcesses,
+      @Value("${tool.media.max-processes:4}") int maxProcesses,
       @Value("${tool.media.threads:1}") int threads,
       @Value("${tool.ffmpeg.dir:}") String ffmpegDir) {
     if (maxProcesses < 1 || threads < 1) {
@@ -74,12 +75,23 @@ public class MediaProcessRunner {
 
   public int run(ProcessBuilder builder, Duration timeout)
       throws IOException, InterruptedException {
+    return runWithSlots(slots, builder, timeout);
+  }
+
+  /** 网络下载（如 yt-dlp）使用独立信号量，避免长时间慢速下载阻塞 ffmpeg 抽帧与音轨转码。 */
+  public int runDownload(ProcessBuilder builder, Duration timeout)
+      throws IOException, InterruptedException {
+    return runWithSlots(downloadSlots, builder, timeout);
+  }
+
+  private int runWithSlots(Semaphore pool, ProcessBuilder builder, Duration timeout)
+      throws IOException, InterruptedException {
     if (closed) throw new BusinessException(ErrorCode.SERVICE_UNAVAILABLE, "媒体工具服务正在关闭");
     long taskLimit = TimeUnit.MILLISECONDS.toNanos(AgentExecutionBudget.remainingMillis());
     long limit = Math.min(timeout.toNanos(), taskLimit);
     long deadline = System.nanoTime() + limit;
-    long admissionWait = Math.min(limit, TimeUnit.SECONDS.toNanos(30));
-    if (!slots.tryAcquire(admissionWait, TimeUnit.NANOSECONDS)) {
+    long admissionWait = Math.min(limit, TimeUnit.SECONDS.toNanos(120));
+    if (!pool.tryAcquire(admissionWait, TimeUnit.NANOSECONDS)) {
       if (admissionWait == taskLimit)
         throw new AgentExecutionBudget.DeadlineExceededException("等待媒体工具时已耗尽任务预算");
       throw new BusinessException(ErrorCode.SERVICE_UNAVAILABLE, "媒体工具繁忙，请稍后重试");
@@ -105,7 +117,7 @@ public class MediaProcessRunner {
         synchronized (active) {
           active.remove(process);
         }
-        slots.release();
+        pool.release();
       }
     }
   }

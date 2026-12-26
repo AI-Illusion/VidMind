@@ -152,4 +152,45 @@ class GuideFrameRendererTest {
     assertTrue(uncertaintyStart > evidenceEnd);
     assertTrue(completed.result().contains("演示数据仅反映录制时状态"));
   }
+
+  @Test
+  void extractsExactFrameOnDemandAndReusesMinioCacheWhenContextHasNoPreloadedFrames()
+      throws Exception {
+    AgentCheckpointService checkpoints = mock(AgentCheckpointService.class);
+    MinioUtils minio = mock(MinioUtils.class);
+    var runner = mock(com.example.server.utils.MediaProcessRunner.class);
+    String source = "http://localhost:19000/media/video.mp4";
+    VideoContext context =
+        new VideoContext(
+            source,
+            "装机",
+            List.of(new VideoContext.VideoSegment(0, 600_000, "CPU 安装", List.of(), List.of())));
+    when(checkpoints.loadContext(23L)).thenReturn(context);
+    when(minio.isManagedFile(source)).thenReturn(true);
+    when(minio.readableSource(source)).thenReturn(source + "?sig=video");
+    String cacheObj = "evidence-frames/guide-23-430s.jpg";
+    String cacheUrl = "http://localhost:19000/media/" + cacheObj;
+    when(minio.objectExists(cacheObj)).thenReturn(false, true);
+    when(minio.objectUrl(cacheObj)).thenReturn(cacheUrl);
+    doAnswer(
+            inv -> {
+              List<String> args = inv.getArgument(0);
+              java.nio.file.Files.write(java.nio.file.Path.of(args.getLast()), new byte[] {1, 2});
+              return null;
+            })
+        .when(runner)
+        .ffmpeg(anyList(), any(), any());
+    when(minio.uploadObject(eq(cacheObj), any(), eq(2L), eq("image/jpeg"))).thenReturn(cacheUrl);
+    when(minio.readableSource(cacheUrl)).thenReturn(cacheUrl + "?sig=frame");
+
+    GuideFrameRenderer renderer = new GuideFrameRenderer(checkpoints, minio, runner);
+    String first = renderer.resolveFrames(23L, "[[frame:07:10|AMD 插槽金三角]]");
+    String second = renderer.resolveFrames(23L, "[[frame:07:10|AMD 插槽金三角]]");
+
+    String expected =
+        "[![AMD 插槽金三角 · 07:10](http://localhost:19000/media/evidence-frames/guide-23-430s.jpg?sig=frame \"video-frame:430\")](#video-t=430)";
+    assertEquals(expected, first);
+    assertEquals(expected, second);
+    verify(runner, times(1)).ffmpeg(anyList(), any(), any());
+  }
 }

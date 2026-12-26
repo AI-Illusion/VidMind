@@ -3,10 +3,15 @@ package com.example.server.utils;
 import io.minio.GetObjectArgs;
 import io.minio.GetObjectResponse;
 import io.minio.GetPresignedObjectUrlArgs;
+import io.minio.ListObjectsArgs;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import io.minio.RemoveObjectArgs;
+import io.minio.Result;
+import io.minio.StatObjectArgs;
+import io.minio.errors.ErrorResponseException;
 import io.minio.http.Method;
+import io.minio.messages.Item;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
@@ -101,6 +106,41 @@ public class MinioUtils {
       inputStream.transferTo(outputStream);
     } catch (Exception e) {
       throw new IllegalStateException("MinIO 文件读取失败", e);
+    }
+  }
+
+  public boolean objectExists(String objectName) {
+    validateObjectName(objectName);
+    try {
+      minioClient.statObject(
+          StatObjectArgs.builder().bucket(bucketName).object(objectName).build());
+      return true;
+    } catch (ErrorResponseException e) {
+      String code = e.errorResponse() == null ? "" : e.errorResponse().code();
+      if ("NoSuchKey".equals(code) || "NoSuchObject".equals(code)) return false;
+      throw new IllegalStateException("MinIO 对象状态查询失败", e);
+    } catch (Exception e) {
+      throw new IllegalStateException("MinIO 对象状态查询失败", e);
+    }
+  }
+
+  public void removeByPrefix(String prefix) {
+    validateObjectName(prefix);
+    try {
+      for (Result<Item> entry :
+          minioClient.listObjects(
+              ListObjectsArgs.builder()
+                  .bucket(bucketName)
+                  .prefix(prefix)
+                  .recursive(true)
+                  .build())) {
+        Item item = entry.get();
+        if (item != null && !item.isDir() && item.objectName() != null) {
+          removeObject(item.objectName());
+        }
+      }
+    } catch (Exception e) {
+      throw new IllegalStateException("MinIO 前缀对象清理失败", e);
     }
   }
 
