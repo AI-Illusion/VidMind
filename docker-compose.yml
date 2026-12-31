@@ -1,0 +1,219 @@
+services:
+  mysql:
+    restart: unless-stopped
+    image: mysql:8.0.43@sha256:3e646bcda0d9448ffa3d2024eef04e1bca95528ec19b9e8b76749da9d97d4a10
+    ports:
+      - "127.0.0.1:3307:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_DATABASE: media_db
+      MYSQL_USER: ${MYSQL_APP_USER:-vidmind}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      TZ: Asia/Shanghai
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - ./mysql/data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    restart: unless-stopped
+    image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
+    ports:
+      - "127.0.0.1:6379:6379"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - ./redis/data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  qdrant:
+    restart: unless-stopped
+    image: qdrant/qdrant:v1.18.2@sha256:75eab8c4ba42096724fdcfde8b4de0b5713d529dde32f285a1f86fdcb2c9e50c
+    ports:
+      - "127.0.0.1:6333:6333"
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    volumes:
+      - ./qdrant/data:/qdrant/storage
+
+  minio:
+    restart: unless-stopped
+    build: ./infra/minio
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY is required}
+    command: server /data --console-address ":9001"
+    volumes:
+      - ./minio/data:/data
+
+  rmqnamesrv:
+    image: apache/rocketmq:5.3.4@sha256:d57ee4ebbd9d7bb6e185775bde41c128e98f185b25bf0b05c77d4e6c010572b8
+    ports:
+      - "127.0.0.1:${ROCKETMQ_NAMESRV_PORT:-9876}:9876"
+    environment:
+      JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    restart: unless-stopped
+    command: sh mqnamesrv
+
+  rmq-init:
+    image: apache/rocketmq:5.3.4@sha256:d57ee4ebbd9d7bb6e185775bde41c128e98f185b25bf0b05c77d4e6c010572b8
+    user: "0:0"
+    volumes:
+      - rocketmq-store:/home/rocketmq/store
+      - rocketmq-logs:/home/rocketmq/logs
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        for dir in /home/rocketmq/store /home/rocketmq/logs; do
+          if [ "$$(stat -c %u:%g "$$dir")" != 3000:3000 ]; then chown -R 3000:3000 "$$dir"; fi
+        done
+    restart: "no"
+
+  rmqbroker:
+    image: apache/rocketmq:5.3.4@sha256:d57ee4ebbd9d7bb6e185775bde41c128e98f185b25bf0b05c77d4e6c010572b8
+    ports:
+      - "127.0.0.1:20911:20911"
+      - "127.0.0.1:20909:20909"
+    environment:
+      NAMESRV_ADDR: rmqnamesrv:9876
+      BROKER_ID: 0
+      BROKER_ROLE: ASYNC_MASTER
+      JAVA_OPT_EXT: -server -Xms256m -Xmx256m -Xmn128m
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+      - rocketmq-store:/home/rocketmq/store
+      - rocketmq-logs:/home/rocketmq/logs
+    restart: unless-stopped
+    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/20911"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+    depends_on:
+      rmqnamesrv: {condition: service_started}
+      rmq-init: {condition: service_completed_successfully}
+
+  rmq-topics:
+    image: apache/rocketmq:5.3.4@sha256:d57ee4ebbd9d7bb6e185775bde41c128e98f185b25bf0b05c77d4e6c010572b8
+    depends_on:
+      rmqbroker: {condition: service_healthy}
+    environment:
+      ANALYSIS: ${ROCKETMQ_ANALYSIS_TOPIC:-video-analysis-topic}
+      DEAD: ${ROCKETMQ_ANALYSIS_DEAD_TOPIC:-video-analysis-dead-topic}
+      JAVA_OPT_EXT: -server -Xms128m -Xmx256m -Xmn64m
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        for topic in "$$ANALYSIS" "$$DEAD"; do
+          attempts=0
+          until sh "$$ROCKETMQ_HOME/bin/mqadmin" updateTopic -n rmqnamesrv:9876 -b rmqbroker:20911 -t "$$topic"; do
+            attempts=$$((attempts+1))
+            if [ "$$attempts" -ge 10 ]; then exit 1; fi
+            sleep 2
+          done
+        done
+    restart: "no"
+
+  asr:
+    build: ./local-media-ai
+    restart: unless-stopped
+    init: true
+    gpus: all
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      LOCAL_ASR_MODEL_NAME: qwen3-asr-0.6b
+    volumes:
+      - type: bind
+        source: ./local-models/Qwen3-ASR-0.6B
+        target: /models/asr
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:18000:18000"
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 120s
+    stop_grace_period: 30s
+
+  backend:
+    build:
+      context: .
+      dockerfile: infra/app/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      asr: {condition: service_healthy}
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_started}
+      rmqbroker: {condition: service_healthy}
+      rmq-topics: {condition: service_completed_successfully}
+      qdrant: {condition: service_started}
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-9090}:9090"
+    env_file: .env
+    environment:
+      MYSQL_ROOT_PASSWORD: ""
+      JAVA_HOME: /opt/java/openjdk
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: "9090"
+      ASR_READY_URL: http://asr:18000/health
+      ASR_URL: http://asr:18000/v1/chat/completions
+      ASR_MODEL: qwen3-asr-0.6b
+      MEDIA_MAX_UPLOAD_BYTES: "${MEDIA_MAX_UPLOAD_BYTES:-10737418240}"
+      ANALYSIS_QUEUE_TIMEOUT_MS: "${ANALYSIS_QUEUE_TIMEOUT_MS:-7200000}"
+      ANALYSIS_TOTAL_TIMEOUT_MS: "${ANALYSIS_TOTAL_TIMEOUT_MS:-14400000}"
+      DB_URL: "jdbc:mysql://mysql:3306/media_db?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8&allowPublicKeyRetrieval=true"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-video_chunks_v3}
+      ROCKETMQ_NAME_SERVER: rmqnamesrv:9876
+      YTDLP_PATH: /opt/tools/bin/yt-dlp
+      YTDLP_COOKIES: ""
+      YTDLP_COOKIES_FROM_BROWSER: ""
+      FFMPEG_DIR: /usr/bin
+      TZ: Asia/Shanghai
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/ready | grep -q READY"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 90s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: infra/app/web.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:5173:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+volumes:
+  rocketmq-store:
+  rocketmq-logs:

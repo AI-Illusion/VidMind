@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Run in a disposable runner. Do not touch developer volumes or their .env.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+sandbox="$(mktemp -d)"
+export COMPOSE_PROJECT_NAME="vidmind-it-$(openssl rand -hex 6)"
+export COMPOSE_PROFILES=vector
+cd "$sandbox"
+mkdir scripts
+cp "$root"/docker-compose.yml .
+mkdir rocketmq
+cp "$root"/rocketmq/broker.conf rocketmq/
+cp -R "$root"/infra .
+cp "$root"/scripts/dev-up.sh scripts/
+cp "$root"/.env.example .env
+sed -i -E "s/=change-[^ ]*$/=$(openssl rand -hex 16)/; s/^DEEPSEEK_API_KEY=.*/DEEPSEEK_API_KEY=fixture/; s/^VISION_PROVIDER=.*/VISION_PROVIDER=qwen/" .env
+set -a
+source .env
+set +a
+export DB_URL="${DB_URL/localhost/127.0.0.1}"
+export REDIS_HOST=127.0.0.1 MINIO_ENDPOINT=http://127.0.0.1:9000 QDRANT_URL=http://127.0.0.1:6333
+export DEEPSEEK_API_KEY=fixture DASHSCOPE_API_KEY=fixture
+export RERANK_API_KEY=fixture RERANK_URL=http://127.0.0.1:18997/api/v1/services/rerank/text-rerank/text-rerank
+export DEEPSEEK_BASE_URL=http://127.0.0.1:18997/v1 DASHSCOPE_BASE_URL=http://127.0.0.1:18997/v1
+export ASR_URL=http://127.0.0.1:18997/transcribe
+trap 'cd "$sandbox"; docker compose down --volumes --remove-orphans' EXIT
+export METRICS_ENABLED=true METRICS_TOKEN="$(openssl rand -hex 24)"
+VIDMIND_MOCK_ASR=1 bash scripts/dev-up.sh
+(
+  cd "$root/server"
+  bash ../scripts/ci-maven.sh -B org.jacoco:jacoco-maven-plugin:0.8.13:prepare-agent package
+)
+export JACOCO_AGENT="$HOME/.m2/repository/org/jacoco/org.jacoco.agent/0.8.13/org.jacoco.agent-0.8.13-runtime.jar"
+export COVERAGE="$root/server/target/jacoco.exec"
+python3 -u "$root/scripts/stack_test.py" "$root"/server/target/server-*.jar
+cd "$root/server"
+bash ../scripts/ci-maven.sh -B org.jacoco:jacoco-maven-plugin:0.8.13:report
+python3 ../scripts/check-coverage.py target/site/jacoco/jacoco.xml --stack

@@ -1,0 +1,34 @@
+package com.example.server.entity;
+
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import java.time.LocalDateTime;
+import lombok.Data;
+
+@Data
+@TableName("media_files")
+public class MediaFile {
+
+  @TableId(type = IdType.AUTO)
+  private Long id;
+
+  private Long userId;
+
+  private String filename;
+  private String status;
+  private String filePath;
+  private String contentHash;
+
+  private String aiSummary;
+  private String transcriptText;
+
+  @com.baomidou.mybatisplus.annotation.TableField(select = false)
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @lombok.ToString.Exclude
+  private String subtitleText;
+
+  private String coverUrl;
+
+  private LocalDateTime uploadTime;
+}

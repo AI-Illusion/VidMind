@@ -1,0 +1,154 @@
+:root {
+  --bg: var(--bg-surface);
+  --ink: var(--text-primary);
+  --sub: var(--text-secondary);
+  --edge: var(--border-default);
+  --line: var(--border-strong);
+  --paper: var(--bg-surface-2);
+  --hover: var(--bg-surface-3);
+  --weak: var(--accent-soft);
+  --card: var(--bg-surface);
+  --button: white;
+}
+[data-theme='light'] {
+  --bg-canvas: #fff;
+  --bg-surface-2: #f6f8fc;
+  --bg-input: #fff;
+  --accent: #365cc8;
+  --accent-hover: #294eaf;
+  --accent-soft: #e5edff;
+  --accent-soft-hover: #dae6ff;
+  --accent-border: #b6cbfc;
+  --text-primary: #17253e;
+  --text-body: #334156;
+  --text-secondary: #5e6c82;
+  --text-muted: #687b97;
+  --border-default: #e4e8f0;
+  --border-strong: #d6deea;
+  --bg-surface-3: #eef2f9;
+  --accent-gradient: #365cc8;
+  --accent-gradient-hover: #2d50ae;
+}
+[data-theme='dark'] {
+  --accent: #98b6ff;
+  --accent-hover: #aec7ff;
+  --accent-soft: #253453;
+  --accent-border: #455a86;
+  --accent-gradient: #395ec2;
+  --accent-gradient-hover: #466ed7;
+}
+html,
+body,
+#app {
+  overflow-x: clip;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+.vm-ui {
+  line-height: 1.6;
+  font-size: 14px;
+  color: var(--ink);
+  min-height: 100dvh;
+  background: var(--bg);
+}
+.vm-ui :where(button, input, textarea, select) {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
+}
+.vm-ui :where(button) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  transition:
+    background-color 0.15s,
+    color 0.15s;
+  white-space: nowrap;
+}
+.vm-ui :where(button:disabled) {
+  opacity: 0.48;
+}
+.vm-ui :where(input, textarea)::placeholder {
+  color: var(--text-muted);
+}
+.vm-ui .row,
+.vm-ui .split {
+  display: flex;
+  align-items: center;
+}
+.vm-ui .split {
+  justify-content: space-between;
+  gap: 12px;
+}
+.vm-ui .vm-main {
+  background: #365cc8;
+  color: white;
+  border-radius: 10px;
+  height: 39px;
+  padding: 0 16px;
+  font-size: 13.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.vm-ui .vm-main:hover:not(:disabled) {
+  background: #294fb9;
+}
+.vm-ui .vm-icon {
+  border-radius: 8px;
+  color: var(--sub);
+  height: 30px;
+  width: 30px;
+  flex: none;
+}
+.vm-ui .vm-icon:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.vm-dialog {
+  width: min(540px, 94vw);
+  max-height: 90dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  box-shadow: var(--shadow-lg);
+  border-radius: 18px;
+  margin: auto;
+  padding: 23px;
+}
+.vm-dialog::backdrop {
+  background: var(--bg-backdrop);
+  backdrop-filter: blur(4px);
+}
+.vm-dialog h2 {
+  font-size: 18px;
+}
+.vm-dialog > header {
+  margin-bottom: 18px;
+}
+.vm-field {
+  border-radius: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line) !important;
+  width: 100%;
+  background: var(--bg-input) !important;
+  color: var(--ink);
+}
+.vm-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--bg-backdrop);
+}
+@media (max-width: 600px) {
+  .vm-dialog {
+    padding: 17px;
+  }
+}

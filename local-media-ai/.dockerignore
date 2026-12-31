@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!inference_control.py
+!server.py
+!healthcheck.py
+!test_*.py
